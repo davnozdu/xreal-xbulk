@@ -1,0 +1,51 @@
+#!/bin/sh
+# xbulk-up.sh - add the raw bulk channel (xbulkd) to the running USB gadget.
+# RAM only: nothing on flash changes, a reboot returns the stock gadget.
+# The USB link drops for 1-2 s while the gadget is re-bound (the host
+# re-enumerates; phone tethering comes back by itself).
+# If the host does not configure the gadget within WAIT s, everything is
+# rolled back to the stock layout. Run detached:  setsid xbulk-up.sh [-b] &
+# Log: /tmp/xbulk.log
+B=$(dirname "$0")
+G=/sys/kernel/config/usb_gadget/g0
+F=$G/functions/ffs.xbulk
+L=$G/configs/b.1/f_xbulk
+M=/dev/usb-ffs/xbulk
+LOG=/tmp/xbulk.log
+WAIT=${WAIT:-20}
+exec >> $LOG 2>&1
+echo "== $(cut -d' ' -f1 /proc/uptime) up $*"
+
+udc_state() { cat /sys/class/udc/*/state 2>/dev/null | head -1; }
+rebind() {   # rebind <udc>
+	echo "" > $G/UDC 2>/dev/null
+	sleep 0.3
+	echo "$1" > $G/UDC
+}
+rollback() {
+	echo "rollback: $1"
+	U=$(cat $G/UDC); [ -n "$U" ] || U=$UDC
+	rm -f $L
+	rebind "$U"
+	pkill -f "xbulkd -m $M" 2>/dev/null || kill $(pidof xbulkd) 2>/dev/null
+	sleep 0.3; umount $M 2>/dev/null; rmdir $F 2>/dev/null
+	echo "rolled back, state=$(udc_state)"
+	exit 1
+}
+
+UDC=$(cat $G/UDC)
+[ -n "$UDC" ] || { echo "gadget not bound, abort"; exit 1; }
+[ -e $L ] && { echo "already up"; exit 0; }
+
+mkdir -p $F || { echo "mkdir function failed"; exit 1; }
+mkdir -p $M
+grep -q " $M " /proc/mounts || mount -t functionfs xbulk $M || rollback "mount functionfs"
+"$B/xbulkd" -m $M "$@" >> $LOG 2>&1 &
+n=0; while [ ! -e $M/ep1 ] && [ $n -lt 30 ]; do sleep 0.1; n=$((n+1)); done
+[ -e $M/ep1 ] || rollback "xbulkd did not write descriptors"
+
+ln -s $F $L || rollback "link"
+rebind "$UDC" || rollback "bind failed (endpoints?)"
+n=0; while [ "$(udc_state)" != configured ] && [ $n -lt $WAIT ]; do sleep 1; n=$((n+1)); done
+[ "$(udc_state)" = configured ] || rollback "host did not configure in ${WAIT}s"
+echo "up: $(udc_state) $(cat /sys/class/udc/*/current_speed)"
