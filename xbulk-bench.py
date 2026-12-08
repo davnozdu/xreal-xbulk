@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""xbulk-bench.py - host-side throughput test for the glasses' raw bulk channel.
+
+Needs libusb + pyusb. The glasses must run `xbulkd -b` (bench mode: discards
+what we send, streams zeros back).
+
+  xbulk-bench.py [seconds] [chunk_KB]
+"""
+import sys
+import time
+
+import usb.backend.libusb1
+import usb.core
+import usb.util
+
+VID, PIDS = 0x3318, (0x0436, 0x0438)
+SECS = float(sys.argv[1]) if len(sys.argv) > 1 else 10
+CHUNK = (int(sys.argv[2]) if len(sys.argv) > 2 else 1024) * 1024
+
+be = usb.backend.libusb1.get_backend(
+    find_library=lambda _: "/opt/homebrew/lib/libusb-1.0.dylib")
+dev = None
+for pid in PIDS:
+    dev = usb.core.find(idVendor=VID, idProduct=pid, backend=be)
+    if dev:
+        break
+if not dev:
+    sys.exit("glasses not found")
+
+cfg = dev.get_active_configuration()
+intf = usb.util.find_descriptor(
+    cfg, bInterfaceClass=0xFF, bInterfaceSubClass=0x58, bInterfaceProtocol=0x01)
+if intf is None:
+    sys.exit("no xbulk interface (is xbulk-up.sh running?)")
+print(f"interface {intf.bInterfaceNumber}, speed code {dev.speed}")
+usb.util.claim_interface(dev, intf)
+ep_out = usb.util.find_descriptor(
+    intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT)
+ep_in = usb.util.find_descriptor(
+    intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN)
+
+buf = bytes(CHUNK)
+t0 = time.time(); n = 0
+while time.time() - t0 < SECS:
+    n += ep_out.write(buf, timeout=5000)
+dt = time.time() - t0
+print(f"host -> glasses: {n / dt / 1e6:.1f} MB/s = {n * 8 / dt / 1e6:.0f} Mbit/s")
+
+rb = usb.util.create_buffer(CHUNK)
+t0 = time.time(); n = 0
+while time.time() - t0 < SECS:
+    n += ep_in.read(rb, timeout=5000)
+dt = time.time() - t0
+print(f"glasses -> host: {n / dt / 1e6:.1f} MB/s = {n * 8 / dt / 1e6:.0f} Mbit/s")
+usb.util.release_interface(dev, intf)
