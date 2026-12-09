@@ -39,3 +39,18 @@ Tunnel CPU includes wget's own loopback TCP. Phone -> glasses stream (ssh to the
 glasses' port 22 through the tunnel) works. Killing the host side ends the
 session after 3 s (`/tmp/xbulk.app` removed); a new HELLO starts a new session.
 Note: the stock firmware leaves `lo` down; xbulk-up.sh raises it.
+
+## Round 4: the kernel path (2026-12-09, Mac host advertising CONNECT + DNS + UDP)
+
+- media over the tunnel: 32 MB of /dev/urandom, md5 equal on both sides, 31.1 MB/s (short
+  transfer, the start included).
+- DNS through xbulkd's relay (first nameserver 127.0.0.1, DNSQ): `nslookup example.com`
+  0.29 s.
+- DNS through the kernel path (hev -> SOCKS5 UDP ASSOCIATE -> T_UDPOPEN/T_UDP): query to
+  1.1.1.1 answered in 0.20 s. This is the path that used to time out: xbulkd answered
+  "command not supported" to UDP ASSOCIATE.
+- static `busybox wget http://example.com/` through hev (SOCKS5 CONNECT): 577 B, rc 0.
+- host killed: `/tmp/xbulk.inet` gone, hev stopped, no xtun0 routes, the `# xbulk` line
+  removed from resolv.conf, the NCM path still 20.8 MB/s. A DNS lookup then takes 30 s
+  because the only nameserver left (`10.148.184.194`, from the phone's tether DHCP) is
+  dead — that is the USB link's own state, not the tunnel's.
