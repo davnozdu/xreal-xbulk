@@ -5,6 +5,7 @@
 # re-enumerates; phone tethering comes back by itself).
 # If the host does not configure the gadget within WAIT s, everything is
 # rolled back to the stock layout. Run detached:  setsid xbulk-up.sh [-b] &
+# xbulk-watch.sh restarts the channel if xbulkd dies (at most 3 times / 10 min).
 # Log: /tmp/xbulk.log
 B=$(dirname "$0")
 G=/sys/kernel/config/usb_gadget/g0
@@ -42,7 +43,9 @@ UDC=$(cat $G/UDC)
 
 mkdir -p $F || { echo "mkdir function failed"; exit 1; }
 mkdir -p $M
-grep -q " $M " /proc/mounts || mount -t functionfs xbulk $M || rollback "mount functionfs"
+# no_disconnect: if xbulkd dies, only this function goes quiet. Without it the
+# kernel unregisters the whole gadget (network included) when ep0 is closed.
+grep -q " $M " /proc/mounts || mount -t functionfs -o no_disconnect=1 xbulk $M || rollback "mount functionfs"
 "$B/xbulkd" -m $M "$@" >> $LOG 2>&1 &
 n=0; while [ ! -e $M/ep1 ] && [ $n -lt 30 ]; do sleep 0.1; n=$((n+1)); done
 [ -e $M/ep1 ] || rollback "xbulkd did not write descriptors"
@@ -54,3 +57,5 @@ rebind "$UDC" || rollback "bind failed (endpoints?)"
 n=0; while [ "$(udc_state)" != configured ] && [ $n -lt $WAIT ]; do sleep 1; n=$((n+1)); done
 [ "$(udc_state)" = configured ] || rollback "host did not configure in ${WAIT}s"
 echo "up: $(udc_state) $(cat /sys/class/udc/*/current_speed)"
+echo "$*" > /tmp/xbulk.args
+[ -n "$XBULK_NOWATCH" ] || { setsid "$B/xbulk-watch.sh" </dev/null >/dev/null 2>&1 & }
