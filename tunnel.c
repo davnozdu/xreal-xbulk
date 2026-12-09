@@ -24,7 +24,9 @@ enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE
 #define PADRES 16                      /* room kept for a PAD frame */
 #define APP_FLAG "/tmp/xbulk.app"
 #define DNS_FLAG "/tmp/xbulk.dns"   /* libxtun sends DNS queries to us while this exists */
-#define DNS_PORT 1053
+#define DNS_PORT 53                 /* 127.0.0.1:53, first nameserver in /etc/resolv.conf */
+#define RESOLV "/etc/resolv.conf"
+#define RESOLV_LINE "nameserver 127.0.0.1 # xbulk\n"
 #define HELLO_DNS 1u                 /* HELLO feature bit: the phone answers T_DNSQ */
 #define HELLO_UDP 2u                 /* HELLO feature bit: the phone relays UDP flows */
 #define UDP_FLAG "/tmp/xbulk.udp"   /* libxtun hands UDP to us while this exists */
@@ -794,7 +796,34 @@ static void do_accept_redir(void)
 	st_update(s);
 }
 
-/* a resolver on the glasses asked (libxtun pointed it here): pass it to the phone */
+/* our line first in /etc/resolv.conf (on) or gone (off); the network's own lines stay.
+ * glibc calls connect() inside the resolver, out of libxtun's reach, so DNS needs this. */
+static void resolv_mark(int on)
+{
+	char old[8192], neu[8192 + sizeof(RESOLV_LINE)];
+	int fd = open(RESOLV, O_RDONLY | O_CLOEXEC);
+	ssize_t n = fd >= 0 ? read(fd, old, sizeof(old) - 1) : 0;
+	if (fd >= 0) close(fd);
+	if (n < 0) n = 0;
+	old[n] = 0;
+	size_t len = 0;
+	if (on) { memcpy(neu, RESOLV_LINE, sizeof(RESOLV_LINE) - 1); len = sizeof(RESOLV_LINE) - 1; }
+	for (char *line = old; *line;) {
+		char *end = strchr(line, '\n');
+		size_t l = end ? (size_t)(end - line + 1) : strlen(line);
+		if (!memmem(line, l, "# xbulk", 7)) { memcpy(neu + len, line, l); len += l; }
+		line += l;
+	}
+	if (len == (size_t)n && !memcmp(neu, old, len)) return;
+	fd = open(RESOLV ".xbulk", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0) return;
+	int ok = write(fd, neu, len) == (ssize_t)len;
+	close(fd);
+	if (!ok || rename(RESOLV ".xbulk", RESOLV) != 0) unlink(RESOLV ".xbulk");
+}
+
+/* a resolver on the glasses asked: pass it to the phone; without a phone that can answer,
+ * REFUSED at once so the resolver moves on to the network's nameserver without waiting */
 static void do_dns(void)
 {
 	unsigned char q[4096];
@@ -803,7 +832,13 @@ static void do_dns(void)
 		socklen_t fl = sizeof(from);
 		ssize_t n = recvfrom(dfd, q, sizeof(q), MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
 		if (n < 0) return;
-		if (!linked || !peer_dns || n < 12) continue;   /* the resolver retries / moves on */
+		if (n < 12) continue;
+		if (!linked || !peer_dns) {
+			q[2] |= 0x80;                          /* QR: a response */
+			q[3] = (unsigned char)((q[3] & 0xf0) | 5);   /* RCODE 5: REFUSED */
+			if (sendto(dfd, q, (size_t)n, MSG_DONTWAIT, (struct sockaddr *)&from, fl) < 0) {}
+			continue;
+		}
 		dns_tag = dns_tag == 0xffff ? 1 : dns_tag + 1;
 		int k = dns_tag % DNS_PEND;
 		dpend[k].tag = dns_tag;
@@ -815,7 +850,7 @@ static void do_dns(void)
 	}
 }
 
-static void on_term(int sig) { (void)sig; unlink(APP_FLAG); unlink(DNS_FLAG); unlink(UDP_FLAG); _exit(0); }
+static void on_term(int sig) { (void)sig; unlink(APP_FLAG); unlink(DNS_FLAG); unlink(UDP_FLAG); resolv_mark(0); _exit(0); }
 
 static int tunnel_run(int ep0, int ep1, int ep2)
 {
@@ -864,6 +899,7 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 			close(dfd);
 			dfd = -1;
 		}
+		resolv_mark(dfd >= 0);
 	}
 	struct epoll_event e = { .events = EPOLLIN };
 	e.data.u32 = TAG_EVFD;   epoll_ctl(epfd, EPOLL_CTL_ADD, evfd, &e);

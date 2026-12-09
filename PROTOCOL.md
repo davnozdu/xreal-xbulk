@@ -86,7 +86,7 @@ serves XREAL Stream: glasses OPEN :8765 goes to the phone's 127.0.0.1:8765, and
 
 HELLO may carry a third u32 of feature bits; bit 0 = the sender answers DNSQ (the
 rooted phone's daemon does, with Android's resolver). xbulkd then creates
-/tmp/xbulk.dns and relays UDP 127.0.0.1:1053 as DNSQ/DNSA; libxtun points sockets
+/tmp/xbulk.dns and relays UDP 127.0.0.1:53 (first nameserver in /etc/resolv.conf, a "# xbulk" line kept by xbulkd; REFUSED at once while unlinked) as DNSQ/DNSA; libxtun points sockets
 that connect to port 53 there while the file exists.
 
 ## UDP

@@ -8,7 +8,7 @@
  * socket, so the app reads and writes as usual. When the tunnel is not there (no
  * xbulkd, no phone session) the original connect() runs unchanged: the old path.
  * DNS: a UDP socket connected to port 53 (how glibc's resolver sends its queries) is
- * connected to xbulkd's 127.0.0.1:1053 instead, and the phone answers with its own
+ * connected to xbulkd's 127.0.0.1:53 instead (glibc's own resolver is reached through /etc/resolv.conf, see tunnel.c), and the phone answers with its own
  * resolver; only while /tmp/xbulk.dns exists (linked, the phone side can resolve).
  * Other UDP (sockets that connect() or sendto() an internet address) goes as a flow:
  * xbulkd gives a relay port 127.0.0.1:<p>, the datagrams go there instead, and the
@@ -36,7 +36,7 @@
 #include <unistd.h>
 
 #define REDIR_PORT 1081
-#define DNS_PORT 1053
+#define DNS_PORT 53
 #define APP_FLAG "/tmp/xbulk.app"
 #define DNS_FLAG "/tmp/xbulk.dns"
 #define UDP_FLAG "/tmp/xbulk.udp"
