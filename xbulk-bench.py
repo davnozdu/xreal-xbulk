@@ -5,6 +5,7 @@ Needs libusb + pyusb. The glasses must run `xbulkd -b` (bench mode: discards
 what we send, streams zeros back).
 
   xbulk-bench.py [seconds] [chunk_KB]
+  xbulk-bench.py ping [count]      (glasses run `xbulkd -e`: round-trip latency)
 """
 import sys
 import time
@@ -14,6 +15,9 @@ import usb.core
 import usb.util
 
 VID, PIDS = 0x3318, (0x0436, 0x0438)
+PING = len(sys.argv) > 1 and sys.argv[1] == "ping"
+if PING:
+    sys.argv.pop(1)
 SECS = float(sys.argv[1]) if len(sys.argv) > 1 else 10
 CHUNK = (int(sys.argv[2]) if len(sys.argv) > 2 else 1024) * 1024
 
@@ -38,6 +42,22 @@ ep_out = usb.util.find_descriptor(
     intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT)
 ep_in = usb.util.find_descriptor(
     intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN)
+
+if PING:
+    n = int(SECS) if SECS >= 10 else 1000
+    rb = usb.util.create_buffer(512)
+    lat = []
+    for k in range(n):
+        msg = k.to_bytes(4, "little") * 16
+        t = time.perf_counter()
+        ep_out.write(msg, timeout=1000)
+        ep_in.read(rb, timeout=1000)
+        lat.append((time.perf_counter() - t) * 1e6)
+    lat.sort()
+    print(f"round trip, 64 B x {n}: min {lat[0]:.0f} us, median {lat[n // 2]:.0f} us, "
+          f"p99 {lat[int(n * 0.99)]:.0f} us, max {lat[-1]:.0f} us")
+    usb.util.release_interface(dev, intf)
+    sys.exit(0)
 
 buf = bytes(CHUNK)
 t0 = time.time(); n = 0

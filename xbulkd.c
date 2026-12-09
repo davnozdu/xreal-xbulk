@@ -19,6 +19,9 @@
  *
  *   xbulkd -m /dev/usb-ffs/xbulk [-s /tmp/xbulk.sock] [-b]
  *     -b  bench: discard OUT, feed IN with zeros, print MB/s every second
+ *     -e  echo: every OUT transfer is written back on IN (latency test)
+ *     -q N  requests queued per direction (1..32, default 8)
+ *     -z KB bytes per request (default 64)
  *
  * Build: aarch64-linux-gnu-gcc -O2 -static -pthread -o xbulkd xbulkd.c
  */
@@ -50,8 +53,11 @@
 #define LE16(x) ((__le16)(x))
 #define LE32(x) ((__le32)(x))
 
-#define NREQ 8
-#define BUFSZ (64 * 1024)
+#define MAXREQ 32
+static int NREQ = 8;               /* -q: requests queued per direction */
+static size_t BUFSZ = 64 * 1024;   /* -z KB: bytes per request */
+static int echo;                   /* -e: send every OUT transfer straight back on IN */
+static int ep_in_fd = -1;
 
 static const char *mnt = "/dev/usb-ffs/xbulk";
 static const char *sock_path = "/tmp/xbulk.sock";
@@ -227,9 +233,11 @@ static void *out_thread(void *arg)
 {
 	int ep = (int)(intptr_t)arg;
 	aio_context_t ctx = 0;
-	static char bufs[NREQ][BUFSZ] __attribute__((aligned(4096)));
-	struct iocb cb[NREQ], *cbp[NREQ];
-	struct io_event evs[NREQ];
+	char *bufs[MAXREQ];
+	struct iocb cb[MAXREQ], *cbp[MAXREQ];
+	struct io_event evs[MAXREQ];
+	for (int i = 0; i < NREQ; i++)
+		if (posix_memalign((void **)&bufs[i], 4096, BUFSZ)) { logm("oom"); exit(1); }
 
 	if (io_setup_(NREQ, &ctx) < 0) { logm("out io_setup: %s", strerror(errno)); exit(1); }
 	for (;;) {
@@ -266,7 +274,10 @@ static void *out_thread(void *arg)
 					continue;
 				}
 				out_bytes += (uint64_t)res;
-				if (!bench) {
+				if (echo) {
+					if (write_all(ep_in_fd, bufs[i], (size_t)res) == 0)
+						in_bytes += (uint64_t)res;
+				} else if (!bench) {
 					int fd = client_fd;
 					if (fd >= 0 && write_all(fd, bufs[i], (size_t)res) < 0)
 						drop_client(fd);
@@ -286,10 +297,12 @@ static void *in_thread(void *arg)
 {
 	int ep = (int)(intptr_t)arg;
 	aio_context_t ctx = 0;
-	static char bufs[NREQ][BUFSZ] __attribute__((aligned(4096)));
-	struct iocb cb[NREQ], *cbp[NREQ];
-	struct io_event evs[NREQ];
-	int free_slot[NREQ], nfree;
+	char *bufs[MAXREQ];
+	struct iocb cb[MAXREQ], *cbp[MAXREQ];
+	struct io_event evs[MAXREQ];
+	for (int i = 0; i < NREQ; i++)
+		if (posix_memalign((void **)&bufs[i], 4096, BUFSZ)) { logm("oom"); exit(1); }
+	int free_slot[MAXREQ], nfree;
 
 	if (io_setup_(NREQ, &ctx) < 0) { logm("in io_setup: %s", strerror(errno)); exit(1); }
 	for (int i = 0; i < NREQ; i++) {
@@ -384,11 +397,14 @@ static int open_ep(const char *name, int flags)
 int main(int argc, char **argv)
 {
 	int opt;
-	while ((opt = getopt(argc, argv, "m:s:b")) != -1) {
+	while ((opt = getopt(argc, argv, "m:s:beq:z:")) != -1) {
 		switch (opt) {
 		case 'm': mnt = optarg; break;
 		case 's': sock_path = optarg; break;
 		case 'b': bench = 1; break;
+		case 'e': echo = 1; break;
+		case 'q': NREQ = atoi(optarg); if (NREQ < 1) NREQ = 1; if (NREQ > MAXREQ) NREQ = MAXREQ; break;
+		case 'z': BUFSZ = (size_t)atoi(optarg) * 1024; if (BUFSZ < 512) BUFSZ = 512; break;
 		default:
 			fprintf(stderr, "usage: %s [-m ffs_mount] [-s socket] [-b]\n", argv[0]);
 			return 2;
@@ -400,7 +416,8 @@ int main(int argc, char **argv)
 	if (ep0 < 0) return 1;
 	if (write_all(ep0, &descriptors, sizeof(descriptors)) < 0) { logm("descriptors: %s", strerror(errno)); return 1; }
 	if (write_all(ep0, &strings, sizeof(strings)) < 0) { logm("strings: %s", strerror(errno)); return 1; }
-	logm("descriptors written, %d x %d KB queued per direction%s", NREQ, BUFSZ / 1024, bench ? ", BENCH" : "");
+	logm("descriptors written, %d x %zu KB queued per direction%s", NREQ, BUFSZ / 1024,
+	     echo ? ", ECHO" : bench ? ", BENCH" : "");
 
 	int ep1 = open_ep("ep1", O_RDWR);
 	int ep2 = open_ep("ep2", O_RDWR);
@@ -409,8 +426,9 @@ int main(int argc, char **argv)
 	pthread_t t;
 	pthread_create(&t, NULL, ep0_thread, (void *)(intptr_t)ep0);
 	pthread_create(&t, NULL, out_thread, (void *)(intptr_t)ep1);
-	pthread_create(&t, NULL, in_thread, (void *)(intptr_t)ep2);
-	if (!bench) pthread_create(&t, NULL, accept_thread, NULL);
+	ep_in_fd = ep2;
+	if (!echo) pthread_create(&t, NULL, in_thread, (void *)(intptr_t)ep2);
+	if (!bench && !echo) pthread_create(&t, NULL, accept_thread, NULL);
 
 	uint64_t po = 0, pi = 0;
 	for (;;) {
