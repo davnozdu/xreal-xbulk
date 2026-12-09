@@ -68,6 +68,14 @@ jobs:
             dist/SHA256SUMS.txt
           body: |
             USB Tunnel for XREAL One Pro: video, the launcher control channel, DNS, TCP, UDP and NTP of the glasses over one USB bulk channel to the phone.
-            Install on the glasses with `xreal-pkg install xbulk` (package `xreal-xbulk.tar.gz`); the phone side ships in the cast-cancel Magisk module (root) or XREAL Stream (no root).
+            Install on the glasses with `xreal-pkg install xbulk` (package `xreal-xbulk.tar.gz`); the phone side ships in the cast-cancel Magisk module (root) or XREAL Stream (no root) — this release needs no phone update.
             Off by default: enable it in the launcher's Settings -> "USB Tunnel" / "Internet via Tunnel".
+
+            Since v0.2.0:
+            - UDP for the whole system: xbulkd answers SOCKS5 UDP ASSOCIATE, so hev-socks5-tunnel carries QUIC, NTP, DNS of static programs and NFS over UDP. Before it replied "command not supported" and every kernel UDP flow died.
+            - The route follows the peer: the `0/1` + `128/1` routes on xtun0 and the `nameserver 127.0.0.1` line exist only while the session says it carries internet (HELLO bit 2, or DNS+UDP), and go away with the session. A host without CONNECT/DNS/UDP (an old app, a test host) leaves the USB network alone instead of black-holing it.
+            - DNS without a session: `options timeout:1 attempts:1`, so a dead tether nameserver costs 3 s with busybox (one timeout for a single getaddrinfo) instead of 30 s.
+            - `xbulk-host.py` (the test host) speaks CONNECT, DNSQ and UDP, so the whole path can be exercised from a computer.
+            - Latency round in RESULTS.md: 64-byte echo median 0.22 ms (p99 0.65) against 0.98 ms average over NCM; 4 MB requests 31.9 MB/s against 19.0 MB/s.
+
             With the `kmods` package (tun.ko) "Internet via Tunnel" also brings up xtun0 (hev-socks5-tunnel, MIT): NFS/SMB mounts of the kernel and static programs (busybox wget, xcurl, xtorr) go through the tunnel too. ssh of the glasses over the tunnel: phone 127.0.0.1:8022.
