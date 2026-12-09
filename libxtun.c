@@ -132,7 +132,8 @@ static int key_of(const struct sockaddr *a, struct fkey *k)
 static int udp_live(void)
 {
 	struct stat st;
-	if (stat(UDP_FLAG, &st) != 0) return 0;
+	/* raw syscall: glibc's stat() is a GLIBC_2.33 symbol, the glasses have 2.25 */
+	if (syscall(SYS_newfstatat, AT_FDCWD, UDP_FLAG, &st, 0) != 0) return 0;
 	if (st.st_ino != flow_ino || st.st_mtime != flow_mtime) {
 		lock();
 		memset(flows, 0, sizeof(flows));
