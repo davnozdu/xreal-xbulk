@@ -34,6 +34,8 @@ rollback() {
 	exit 1
 }
 
+# at boot the launcher may get here before the vendor binds the gadget: wait for it
+n=0; while [ -z "$(cat $G/UDC 2>/dev/null)" ] && [ $n -lt 30 ]; do sleep 1; n=$((n+1)); done
 UDC=$(cat $G/UDC)
 [ -n "$UDC" ] || { echo "gadget not bound, abort"; exit 1; }
 [ -e $L ] && { echo "already up"; exit 0; }
