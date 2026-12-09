@@ -70,6 +70,9 @@ a 20-byte request (u8 1, u8 family, u16 port BE, u8 addr[16]), then one byte bac
 0 connected, an errno from the phone, or 255 = no tunnel session (the library then
 runs the original connect, i.e. the USB network). xbulkd sends CONNECT and waits
 for OPENED. DNS and UDP stay on the USB network.
+Request version 2 (first byte 2) is sent for non-blocking sockets: xbulkd answers 0
+at once, the app's connect returns EINPROGRESS and runs its own timeout; if the
+phone cannot connect, xbulkd resets the socket (ECONNRESET).
 
 On a rooted phone `xbulk-phone` (cast-cancel module) is the USB host side and also
 serves XREAL Stream: glasses OPEN :8765 goes to the phone's 127.0.0.1:8765, and

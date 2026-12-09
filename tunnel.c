@@ -39,6 +39,7 @@ struct stream {
 	int eof_sent;            /* our socket hit EOF, CLOSE sent */
 	int wait_hdr;            /* redirect: still reading the libxtun request */
 	int wait_open;           /* redirect: CONNECT sent, waiting for OPENED */
+	int async;               /* redirect for a non-blocking connect: no result byte */
 	size_t hdr_len;
 	unsigned char hdr[REDIR_HDR];
 	int peer_closed;         /* CLOSE received: shut the socket's write side when q drains */
@@ -310,7 +311,14 @@ static void st_event(struct stream *s, uint32_t ev)
 		s->hdr_len += (size_t)r;
 		if (s->hdr_len < REDIR_HDR) return;
 		int fam = s->hdr[1];
-		if (s->hdr[0] != 1 || (fam != 4 && fam != 6)) { st_free(s); return; }
+		if ((s->hdr[0] != 1 && s->hdr[0] != 2) || (fam != 4 && fam != 6)) { st_free(s); return; }
+		/* version 2 = the app's socket is non-blocking: answer "accepted" now and let the
+		 * app's own timeout run; a failed connect then shows up as a reset connection */
+		s->async = s->hdr[0] == 2;
+		if (s->async) {
+			unsigned char ok = 0;
+			if (write(s->fd, &ok, 1) != 1) { st_free(s); return; }
+		}
 		unsigned char pay[20];
 		pay[0] = (unsigned char)fam; pay[1] = 0;
 		memcpy(pay + 2, s->hdr + 2, 2);            /* port, network order */
@@ -448,7 +456,17 @@ static void handle_frame(const char *f)
 		else tx_frame(T_RESET, sid, NULL, 0);
 		break;
 	case T_OPENED:
-		if (s && s->wait_open) {
+		if (s && s->wait_open && s->async) {
+			int32_t err = len >= 4 ? (int32_t)rd32(pay) : 111;
+			if (err != 0) {
+				struct linger lg = { 1, 0 };   /* RST: the app sees ECONNRESET */
+				setsockopt(s->fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+				st_free(s);
+				break;
+			}
+			s->wait_open = 0;
+			st_update(s);
+		} else if (s && s->wait_open) {
 			int32_t err = len >= 4 ? (int32_t)rd32(pay) : 111;
 			unsigned char st = err == 0 ? 0 : (unsigned char)(err > 0 && err < 255 ? err : 111);
 			if (write(s->fd, &st, 1) != 1 || err != 0) {

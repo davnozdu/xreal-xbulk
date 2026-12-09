@@ -95,7 +95,11 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
 	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	struct sockaddr_in xb = { .sin_family = AF_INET, .sin_port = htons(REDIR_PORT),
 				  .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-	unsigned char req[20] = { 1 };
+	/* a non-blocking caller runs its own connect timeout (poll): do not block it until the
+	 * phone gives up (15 s); xbulkd accepts at once and resets the socket on failure */
+	long fl0 = sys_fcntl(fd, F_GETFL, 0);
+	int nonblock = fl0 > 0 && (fl0 & O_NONBLOCK);
+	unsigned char req[20] = { (unsigned char)(nonblock ? 2 : 1) };
 	if (addr->sa_family == AF_INET) {
 		const struct sockaddr_in *a = (const struct sockaddr_in *)addr;
 		req[1] = 4;
@@ -134,6 +138,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
 	}
 	close(s);
 	if (fl > 0 && (fl & O_NONBLOCK)) sys_fcntl(fd, F_SETFL, fl & (O_NONBLOCK | O_APPEND));
+	if (nonblock) { errno = EINPROGRESS; return -1; }   /* writable at once, as a connect in progress */
 	errno = saved;
 	return 0;
 }
