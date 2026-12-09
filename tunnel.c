@@ -29,9 +29,12 @@ enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE
 #define RESOLV_LINE "nameserver 127.0.0.1 # xbulk\n"
 #define HELLO_DNS 1u                 /* HELLO feature bit: the phone answers T_DNSQ */
 #define HELLO_UDP 2u                 /* HELLO feature bit: the phone relays UDP flows */
+#define HELLO_INET 4u                /* HELLO feature bit: the phone relays internet for the whole system */
+#define INET_FLAG "/tmp/xbulk.inet" /* the session can carry internet: xbulk-tun.sh follows this file */
 #define UDP_FLAG "/tmp/xbulk.udp"   /* libxtun hands UDP to us while this exists */
 #define LAN_FILE "/tmp/xbulk.lan"   /* the phone's LAN, "192.168.0.143/24" (file manager scan) */
 #define MAXU 128
+#define MAXA 4                      /* SOCKS5 UDP associations (tun2socks keeps one) */
 #define UDP_IDLE_MS 120000
 #define TAG_EVFD 1
 #define TAG_EP0 2
@@ -39,6 +42,7 @@ enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE
 #define TAG_REDIR 4
 #define TAG_DNS 5
 #define TAG_SOCKS 6
+#define TAG_SUDP 7                  /* 7 .. 7+MAXA-1: SOCKS5 UDP relay sockets */
 #define REDIR_HDR 20           /* libxtun request: u8 ver, u8 family, u16 port (BE), u8 addr[16] */
 #define TAG_STREAM 16
 #define TAG_UDP (TAG_STREAM + MAXS)
@@ -56,6 +60,7 @@ struct stream {
 	int async;               /* redirect for a non-blocking connect: no result byte */
 	int is_udp;              /* redirect: a UDP flow request (version 3), see uflow */
 	int socks;               /* SOCKS5 client (tun2socks for the kernel and static programs): 1 greeting, 2 request */
+	int assoc;               /* >0: this stream is a SOCKS5 UDP association's control connection */
 	size_t hdr_len;
 	unsigned char hdr[64];
 	int peer_closed;         /* CLOSE received: shut the socket's write side when q drains */
@@ -65,7 +70,7 @@ struct stream {
 
 static struct stream st[MAXS];
 static int epfd, evfd, t_ep0, t_out, t_in, lfd = -1, rfd = -1, dfd = -1, sfd = -1;
-static int peer_dns, peer_udp;
+static int peer_dns, peer_udp, peer_inet;
 /* UDP flows: an app's datagrams to one internet address go to a relay socket here
  * (127.0.0.1:<port>), travel as T_UDP and leave the phone from a socket connected there */
 static struct uflow {
@@ -73,8 +78,20 @@ static struct uflow {
 	uint16_t sid;
 	struct sockaddr_storage app;   /* where the app's datagrams came from */
 	socklen_t applen;
+	int assoc;                     /* >= 0: the flow came in over a SOCKS5 UDP association */
+	struct sockaddr_storage dst;   /* its destination (needed to build the reply header) */
+	socklen_t dstlen;
+	char *pend;                    /* first datagram held while OPENED is on its way */
+	size_t pendlen;
 	int64_t last;
 } uf[MAXU];
+/* SOCKS5 UDP ASSOCIATE for tun2socks: one relay socket per client (hev keeps one), datagrams
+ * carry their destination in a SOCKS5 header instead of a separate relay port per flow */
+static struct sockudp {
+	int used, fd;
+	struct sockaddr_storage peer;  /* where datagrams come from, replies go back there */
+	socklen_t peerlen;
+} su[MAXA];
 /* DNS queries waiting for the phone: tag (frame sid) -> who asked */
 #define DNS_PEND 64
 static struct { uint16_t tag; int used; struct sockaddr_storage from; socklen_t fromlen; } dpend[DNS_PEND];
@@ -119,6 +136,8 @@ static void put_hdr(char *p, int type, uint16_t sid, uint32_t len)
 
 static void update_all(void);
 static void session_end(const char *why);
+static void assoc_close(int ai);
+static void resolv_mark(int on);
 
 /* ---- IN (glasses -> host) ---- */
 static void tx_submit(void)
@@ -221,10 +240,12 @@ static void update_all(void)
 static void st_free(struct stream *s)
 {
 	if (verbose) logm("stream %04x closed", s->sid);
+	if (s->assoc >= 0) assoc_close(s->assoc);   /* tun2socks is gone: drop its UDP flows */
 	close(s->fd);
 	free(s->q);
 	memset(s, 0, sizeof(*s));
 	s->fd = -1;
+	s->assoc = -1;
 }
 
 static void st_reset(struct stream *s, int tell)
@@ -247,26 +268,47 @@ static void ufree(struct uflow *u, int tell)
 {
 	if (tell && linked) tx_frame(T_RESET, u->sid, NULL, 0);
 	if (verbose) logm("udp %04x closed", u->sid);
-	close(u->fd);
+	if (u->fd >= 0) close(u->fd);
+	free(u->pend);
 	memset(u, 0, sizeof(*u));
 	u->fd = -1;
+}
+
+/* a free flow slot; fd stays -1 until the caller decides (relay socket or SOCKS association) */
+static struct uflow *uflow_alloc(uint16_t sid)
+{
+	for (int i = 0; i < MAXU; i++) {
+		if (uf[i].used) continue;
+		memset(&uf[i], 0, sizeof(uf[i]));
+		uf[i].used = 1;
+		uf[i].fd = -1;
+		uf[i].sid = sid;
+		uf[i].assoc = -1;
+		uf[i].wait = 1;
+		uf[i].last = now_ms();
+		return &uf[i];
+	}
+	return NULL;
 }
 
 /* a relay socket for a new flow: 127.0.0.1:<ephemeral>; 0 port on failure */
 static struct uflow *uflow_new(uint16_t sid)
 {
-	for (int i = 0; i < MAXU; i++) {
-		if (uf[i].used) continue;
-		int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-		struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-		if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) { if (fd >= 0) close(fd); return NULL; }
-		struct epoll_event e = { .events = EPOLLIN };
-		e.data.u32 = TAG_UDP + (uint32_t)i;
-		if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &e) < 0) { close(fd); return NULL; }
-		uf[i] = (struct uflow){ .used = 1, .fd = fd, .wait = 1, .sid = sid, .last = now_ms() };
-		return &uf[i];
+	struct uflow *u = uflow_alloc(sid);
+	if (!u) return NULL;
+	int i = (int)(u - uf);
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+		if (fd >= 0) close(fd);
+		ufree(u, 0);
+		return NULL;
 	}
-	return NULL;
+	struct epoll_event e = { .events = EPOLLIN };
+	e.data.u32 = TAG_UDP + (uint32_t)i;
+	if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &e) < 0) { close(fd); ufree(u, 0); return NULL; }
+	u->fd = fd;
+	return u;
 }
 
 static uint16_t uflow_port(struct uflow *u)
@@ -274,6 +316,155 @@ static uint16_t uflow_port(struct uflow *u)
 	struct sockaddr_in a;
 	socklen_t l = sizeof(a);
 	return getsockname(u->fd, (struct sockaddr *)&a, &l) == 0 ? ntohs(a.sin_port) : 0;
+}
+
+/* ---- SOCKS5 UDP ASSOCIATE (tun2socks: the kernel and static programs) ---- */
+
+static void assoc_close(int ai)
+{
+	struct sockudp *a = &su[ai];
+	if (!a->used) return;
+	for (int i = 0; i < MAXU; i++)
+		if (uf[i].used && uf[i].assoc == ai) ufree(&uf[i], linked);
+	epoll_ctl(epfd, EPOLL_CTL_DEL, a->fd, NULL);
+	close(a->fd);
+	memset(a, 0, sizeof(*a));
+	a->fd = -1;
+}
+
+static int assoc_new(void)
+{
+	for (int i = 0; i < MAXA; i++) {
+		if (su[i].used) continue;
+		int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+			if (fd >= 0) close(fd);
+			return -1;
+		}
+		struct epoll_event e = { .events = EPOLLIN };
+		e.data.u32 = TAG_SUDP + (uint32_t)i;
+		if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &e) < 0) { close(fd); return -1; }
+		memset(&su[i], 0, sizeof(su[i]));
+		su[i].used = 1;
+		su[i].fd = fd;
+		return i;
+	}
+	return -1;
+}
+
+static struct uflow *ufind_dst(int ai, const struct sockaddr *d, socklen_t dl)
+{
+	for (int i = 0; i < MAXU; i++)
+		if (uf[i].used && uf[i].assoc == ai && uf[i].dstlen == dl &&
+		    !memcmp(&uf[i].dst, d, (size_t)dl)) return &uf[i];
+	return NULL;
+}
+
+/* a flow for one destination of an association: no relay socket, replies carry a header */
+static struct uflow *uflow_new_socks(int ai, const struct sockaddr *dst, socklen_t dl)
+{
+	uint16_t sid = 0;
+	for (int k = 0; k < 0x7fff && !sid; k++) {
+		uint16_t c = next_sid;
+		next_sid = next_sid >= 0x7fff ? 1 : next_sid + 1;
+		if (sid_free(c)) sid = c;
+	}
+	if (!sid) return NULL;
+	struct uflow *u = uflow_alloc(sid);
+	if (!u) return NULL;
+	memcpy(&u->dst, dst, (size_t)dl);
+	u->dstlen = dl;
+	u->assoc = ai;
+	unsigned char pay[20];
+	int fam = dst->sa_family;
+	pay[0] = (unsigned char)(fam == AF_INET ? 4 : 6);
+	pay[1] = 0;
+	if (fam == AF_INET) {
+		const struct sockaddr_in *s4 = (const struct sockaddr_in *)dst;
+		memcpy(pay + 2, &s4->sin_port, 2);
+		memcpy(pay + 4, &s4->sin_addr, 4);
+	} else {
+		const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)dst;
+		memcpy(pay + 2, &s6->sin6_port, 2);
+		memcpy(pay + 4, &s6->sin6_addr, 16);
+	}
+	tx_frame(T_UDPOPEN, sid, pay, fam == AF_INET ? 8 : 20);
+	return u;
+}
+
+/* datagrams from tun2socks: a SOCKS5 UDP header (RSV, FRAG, ATYP, addr, port) then the payload */
+static void socks_udp_event(int ai)
+{
+	struct sockudp *a = &su[ai];
+	unsigned char b[65536 + 32];
+	for (;;) {
+		struct sockaddr_storage from;
+		socklen_t fl = sizeof(from);
+		ssize_t n = recvfrom(a->fd, b, 65536 + 32, MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
+		if (n < 0) return;
+		if (!linked || n < 10 || b[0] || b[1] || b[2]) continue;   /* no fragmentation */
+		struct sockaddr_storage dst;
+		socklen_t dl;
+		memset(&dst, 0, sizeof(dst));
+		size_t hl;
+		if (b[3] == 1) {
+			struct sockaddr_in *d4 = (struct sockaddr_in *)&dst;
+			d4->sin_family = AF_INET;
+			memcpy(&d4->sin_addr, b + 4, 4);
+			memcpy(&d4->sin_port, b + 8, 2);
+			dl = sizeof(*d4);
+			hl = 10;
+		} else if (b[3] == 4 && n >= 22) {
+			struct sockaddr_in6 *d6 = (struct sockaddr_in6 *)&dst;
+			d6->sin6_family = AF_INET6;
+			memcpy(&d6->sin6_addr, b + 4, 16);
+			memcpy(&d6->sin6_port, b + 20, 2);
+			dl = sizeof(*d6);
+			hl = 22;
+		} else continue;
+		if ((size_t)n <= hl || (size_t)n - hl > 65507) continue;
+		if (a->peerlen != fl || memcmp(&a->peer, &from, (size_t)fl)) { a->peer = from; a->peerlen = fl; }
+		if (!peer_udp) continue;               /* the peer has no UDP relay */
+		struct uflow *u = ufind_dst(ai, (struct sockaddr *)&dst, dl);
+		if (!u) {
+			u = uflow_new_socks(ai, (struct sockaddr *)&dst, dl);
+			if (!u) continue;
+		}
+		u->last = now_ms();
+		if (u->wait) {
+			if (!u->pend) {
+				u->pend = malloc((size_t)n - hl);
+				if (u->pend) { memcpy(u->pend, b + hl, (size_t)n - hl); u->pendlen = (size_t)n - hl; }
+			}
+			continue;
+		}
+		tx_frame(T_UDP, u->sid, b + hl, (uint32_t)((size_t)n - hl));
+	}
+}
+
+/* reply to tun2socks: the SOCKS5 UDP header of the flow's destination, then the datagram */
+static void socks_udp_send(struct uflow *u, const char *pay, uint32_t len)
+{
+	struct sockudp *a = &su[u->assoc];
+	if (!a->used || !a->peerlen || len > 65507) return;
+	unsigned char b[10 + 65507];
+	size_t hl;
+	if (u->dst.ss_family == AF_INET) {
+		const struct sockaddr_in *d4 = (const struct sockaddr_in *)&u->dst;
+		b[0] = 0; b[1] = 0; b[2] = 0; b[3] = 1;
+		memcpy(b + 4, &d4->sin_addr, 4);
+		memcpy(b + 8, &d4->sin_port, 2);
+		hl = 10;
+	} else {
+		const struct sockaddr_in6 *d6 = (const struct sockaddr_in6 *)&u->dst;
+		b[0] = 0; b[1] = 0; b[2] = 0; b[3] = 4;
+		memcpy(b + 4, &d6->sin6_addr, 16);
+		memcpy(b + 20, &d6->sin6_port, 2);
+		hl = 22;
+	}
+	memcpy(b + hl, pay, len);
+	if (sendto(a->fd, b, hl + len, MSG_DONTWAIT, (struct sockaddr *)&a->peer, a->peerlen) < 0) {}
 }
 
 /* datagrams from the app -> T_UDP; dropped (as UDP may be) when the queue is busy */
@@ -310,6 +501,7 @@ static struct stream *st_new(int fd, uint16_t sid)
 		s->used = 1;
 		s->fd = fd;
 		s->sid = sid;
+		s->assoc = -1;
 		s->credit = peer_window;
 		int one = 1, sz = 1 << 20;
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -354,6 +546,7 @@ static void st_read(struct stream *s)
 		s->credit -= (uint32_t)r;
 		t_in_bytes += (uint64_t)r;
 	} else if (r == 0) {
+		if (s->assoc >= 0) { st_free(s); return; }   /* control socket of a UDP association */
 		tx_frame(T_CLOSE, s->sid, NULL, 0);
 		s->eof_sent = 1;
 		st_maybe_done(s);
@@ -406,7 +599,33 @@ static void socks_read(struct stream *s, uint32_t ev)
 	int atyp = s->hdr[3], alen = atyp == 1 ? 4 : atyp == 4 ? 16 : -1;
 	unsigned char code = 0;
 	if (s->hdr[0] != 5) { st_free(s); return; }
-	if (s->hdr[1] != 1) code = 7;            /* only CONNECT */
+	if (s->hdr[1] == 3) {                   /* UDP ASSOCIATE: one relay socket for tun2socks */
+		if (alen < 0) code = 8;
+		else if (s->hdr_len < (size_t)(4 + alen + 2)) return;
+		int ai = code ? -1 : assoc_new();
+		if (ai < 0) code = 1;
+		unsigned char ans[10] = { 5, code, 0, 1, 127, 0, 0, 1, 0, 0 };
+		if (!code) {
+			struct sockaddr_in a;
+			socklen_t l = sizeof(a);
+			if (getsockname(su[ai].fd, (struct sockaddr *)&a, &l) == 0) {
+				ans[8] = (unsigned char)(a.sin_port >> 8);
+				ans[9] = (unsigned char)(a.sin_port & 0xff);
+			}
+			if (write(s->fd, ans, 10) != 10) { assoc_close(ai); st_free(s); return; }
+			s->assoc = ai;
+			s->socks = 0;
+			s->wait_hdr = 0;
+			if (verbose) logm("stream %04x: socks udp associate, relay port %u", s->sid,
+					  (unsigned)(ans[8] << 8 | ans[9]));
+			st_update(s);
+			return;
+		}
+		if (write(s->fd, ans, 10) < 0) {}
+		st_free(s);
+		return;
+	}
+	if (s->hdr[1] != 1) code = 7;            /* only CONNECT and UDP ASSOCIATE */
 	else if (alen < 0) code = 8;             /* no domain names */
 	if (!code && s->hdr_len < (size_t)(4 + alen + 2)) return;
 	if (code) {
@@ -582,7 +801,11 @@ static void session_end(const char *why)
 	unlink(DNS_FLAG);
 	peer_udp = 0;
 	unlink(UDP_FLAG);
+	peer_inet = 0;
+	unlink(INET_FLAG);
 	unlink(LAN_FILE);
+	resolv_mark(0);
+	for (int i = 0; i < MAXA; i++) if (su[i].used) assoc_close(i);
 	for (int i = 0; i < MAXU; i++) if (uf[i].used) ufree(&uf[i], 0);
 	session_reset_streams();
 	unlink(APP_FLAG);
@@ -616,6 +839,14 @@ static void handle_frame(const char *f)
 		for (int i = 0; i < MAXU; i++) if (uf[i].used) ufree(&uf[i], 0);
 		peer_udp = len >= 12 && (rd32(pay + 8) & HELLO_UDP) && rfd >= 0;
 		if (peer_udp && (fd = open(UDP_FLAG, O_CREAT | O_WRONLY | O_TRUNC, 0644)) >= 0) close(fd);
+		/* the whole-system route (kernel and static programs) only when the peer can carry
+		 * internet: an old app or a test host without CONNECT/DNS/UDP must not black-hole
+		 * the USB network, so xbulk-tun.sh follows this file instead of the setting alone */
+		uint32_t bits = len >= 12 ? rd32(pay + 8) : 0;
+		peer_inet = (bits & HELLO_INET) || (peer_dns && peer_udp);
+		unlink(INET_FLAG);
+		if (peer_inet && (fd = open(INET_FLAG, O_CREAT | O_WRONLY | O_TRUNC, 0644)) >= 0) close(fd);
+		resolv_mark(peer_dns);
 		unlink(LAN_FILE);
 		if (len >= 20 && rd32(pay + 12) && rd32(pay + 16) >= 16 && rd32(pay + 16) <= 30) {
 			char a[32], line[48];
@@ -650,7 +881,21 @@ static void handle_frame(const char *f)
 		}
 		break;
 	}
-	case T_OPENED:
+	case T_OPENED: {
+		struct uflow *uu = ufind(sid);
+		if (uu && uu->assoc >= 0 && uu->wait) {     /* UDP flow of a SOCKS5 association */
+			int32_t err = len >= 4 ? (int32_t)rd32(pay) : 111;
+			if (err) { ufree(uu, 0); break; }
+			uu->wait = 0;
+			uu->last = now_ms();
+			if (uu->pend) {
+				tx_frame(T_UDP, uu->sid, uu->pend, (uint32_t)uu->pendlen);
+				free(uu->pend);
+				uu->pend = NULL;
+				uu->pendlen = 0;
+			}
+			break;
+		}
 		if (s && s->wait_open && s->is_udp) {
 			int32_t err = len >= 4 ? (int32_t)rd32(pay) : 111;
 			struct uflow *u = ufind(sid);
@@ -694,6 +939,7 @@ static void handle_frame(const char *f)
 			st_update(s);
 		}
 		break;
+	}
 	case T_CLOSE:
 		if (s) { s->peer_closed = 1; st_maybe_done(s); if (s->used) st_update(s); }
 		break;
@@ -708,7 +954,8 @@ static void handle_frame(const char *f)
 		struct uflow *u = ufind(sid);
 		if (!u) { tx_frame(T_RESET, sid, NULL, 0); break; }
 		u->last = now_ms();
-		if (u->applen && sendto(u->fd, pay, len, MSG_DONTWAIT, (struct sockaddr *)&u->app, u->applen) < 0) {}
+		if (u->assoc >= 0) socks_udp_send(u, pay, len);
+		else if (u->applen && sendto(u->fd, pay, len, MSG_DONTWAIT, (struct sockaddr *)&u->app, u->applen) < 0) {}
 		break;
 	}
 	default:  /* PAD, PING, unknown */
@@ -991,7 +1238,7 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 			close(dfd);
 			dfd = -1;
 		}
-		resolv_mark(dfd >= 0);
+		resolv_mark(0);
 	}
 	struct epoll_event e = { .events = EPOLLIN };
 	e.data.u32 = TAG_EVFD;   epoll_ctl(epfd, EPOLL_CTL_ADD, evfd, &e);
@@ -1016,6 +1263,8 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 			else if (tag == TAG_REDIR) do_accept_redir(0);
 			else if (tag == TAG_SOCKS) do_accept_redir(1);
 			else if (tag == TAG_DNS) do_dns();
+			else if (tag >= TAG_SUDP && tag < TAG_SUDP + MAXA && su[tag - TAG_SUDP].used)
+				socks_udp_event((int)(tag - TAG_SUDP));
 			else if (tag >= TAG_UDP && tag < TAG_UDP + MAXU && uf[tag - TAG_UDP].used)
 				udp_event(&uf[tag - TAG_UDP]);
 			else if (tag >= TAG_STREAM && tag < TAG_STREAM + MAXS && st[tag - TAG_STREAM].used)
@@ -1033,7 +1282,7 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 				if (uf[i].used && t - uf[i].last > UDP_IDLE_MS) ufree(&uf[i], 1);
 			/* DHCP of the phone's tethering, iptv.sh etc. rewrite resolv.conf: put our
 			 * line back in front within a second (a read; writes only on a change) */
-			if (dfd >= 0) resolv_mark(1);
+			resolv_mark(linked && peer_dns);
 			if (verbose && (t_out_bytes != po || t_in_bytes != pi))
 				logm("data: to glasses %.1f MB/s, to host %.1f MB/s",
 				     (t_out_bytes - po) / 1048576.0, (t_in_bytes - pi) / 1048576.0);

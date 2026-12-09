@@ -85,8 +85,12 @@ serves XREAL Stream: glasses OPEN :8765 goes to the phone's 127.0.0.1:8765, and
 ## DNS
 
 HELLO may carry a third u32 of feature bits; bit 0 = the sender answers DNSQ (the
-rooted phone's daemon does, with Android's resolver). xbulkd then creates
-/tmp/xbulk.dns and relays UDP 127.0.0.1:53 (first nameserver in /etc/resolv.conf, a "# xbulk" line kept by xbulkd; REFUSED at once while unlinked) as DNSQ/DNSA; libxtun points sockets
+rooted phone's daemon does, with Android's resolver); bit 1 = the sender relays UDP
+flows; bit 2 = the sender carries internet for the whole system (CONNECT, DNS and UDP).
+xbulkd then creates /tmp/xbulk.inet, and xbulk-tun.sh adds the /1 routes only while it
+exists: a peer without bit 2 (and without both bit 0 and bit 1) leaves the USB network
+as it is instead of routing everything into a tunnel that cannot answer. Bit 0 also
+creates /tmp/xbulk.dns, and libxtun points sockets
 that connect to port 53 there while the file exists.
 
 ## UDP
@@ -108,6 +112,10 @@ while the session lasts; the file manager scans that network for NFS/SMB servers
 ## SOCKS5 on the glasses
 
 xbulkd listens on 127.0.0.1:1080 (`-S`, 0 = off): SOCKS5 without authentication, CONNECT
-to IPv4/IPv6 addresses (no names, no UDP ASSOCIATE). It is the same CONNECT/OPENED as a
-libxtun request; `xbulk-tun.sh` puts hev-socks5-tunnel on `xtun0` in front of it, so the
-kernel (NFS/SMB mounts) and static programs reach the network through the tunnel.
+and UDP ASSOCIATE for IPv4/IPv6 addresses (no names). UDP ASSOCIATE answers with a relay
+socket on 127.0.0.1; every datagram carries the usual SOCKS5 UDP header (RSV, FRAG=0, ATYP,
+address, port), each destination becomes a stream (T_UDPOPEN/T_UDP) and the first datagram
+of a flow waits for OPENED instead of being lost. It is the same CONNECT/OPENED as a
+libxtun request. `xbulk-tun.sh` puts hev-socks5-tunnel on `xtun0` in front of it (only while
+`/tmp/xbulk.inet` exists), so the kernel (NFS/SMB mounts) and static programs reach the
+network through the tunnel.

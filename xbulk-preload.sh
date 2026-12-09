@@ -11,8 +11,12 @@ mounted() { grep -q " $E " /proc/mounts; }
 case "$1" in
 on)
     [ -r "$L" ] || exit 1
-    # the kernel and static programs: IP route through the tunnel (background, waits for boot)
-    [ -x "${0%/*}/xbulk-tun.sh" ] && setsid "${0%/*}/xbulk-tun.sh" on </dev/null >/dev/null 2>&1 &
+    # the kernel and static programs: a watcher, so a peer without internet leaves the
+    # USB network alone instead of routing everything into a tunnel that cannot answer
+    W=/tmp/xbulk-tun.watch.pid
+    if [ -x "${0%/*}/xbulk-tun.sh" ] && ! { [ -f $W ] && kill -0 "$(cat $W)" 2>/dev/null; }; then
+        setsid "${0%/*}/xbulk-tun.sh" watch </dev/null >/dev/null 2>&1 &
+    fi
     mounted && exit 0
     # the library must load and leave a program working, or nothing changes
     LD_PRELOAD=$L /bin/busybox true || { echo "preload: $L does not load, left off" >> $LOG; exit 1; }
@@ -21,6 +25,8 @@ on)
     echo "$L" > "$T" && mount --bind "$T" "$E" && echo "preload: on" >> $LOG
     ;;
 off)
+    W=/tmp/xbulk-tun.watch.pid
+    [ -f $W ] && { kill "$(cat $W)" 2>/dev/null; rm -f $W; }
     [ -x "${0%/*}/xbulk-tun.sh" ] && "${0%/*}/xbulk-tun.sh" off
     mounted && umount "$E" && echo "preload: off" >> $LOG
     rm -f "$T"
