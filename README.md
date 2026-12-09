@@ -24,6 +24,11 @@ hev, как только сессия кончилась. Если туннел�
 SOCKS5 CONNECT + UDP ASSOCIATE), UDP динамических программ (T_UDPOPEN/T_UDP), DNS.
 SOCKS5 UDP ASSOCIATE добавлен в xbulkd; hev уже был настроен на `udp: 'udp'`.
 
+DNS: пока сессии нет, в resolv.conf остаются серверы USB-сети и добавляется
+`options timeout:1 attempts:1` — мёртвый DNS из DHCP телефона больше не вешает запрос
+на 30 с (busybox — 3 с, один getaddrinfo — один таймаут). Когда сессия умеет DNS, первой
+идёт строка `nameserver 127.0.0.1 # xbulk`, а options убираются.
+
 **ssh очков через туннель** (демон модуля): `adb forward tcp:2222 tcp:8022`, затем
 `ssh -p 2222 root@127.0.0.1`. Раздача, telnet и сеть через USB не нужны.
 

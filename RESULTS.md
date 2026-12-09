@@ -51,6 +51,33 @@ Note: the stock firmware leaves `lo` down; xbulk-up.sh raises it.
   "command not supported" to UDP ASSOCIATE.
 - static `busybox wget http://example.com/` through hev (SOCKS5 CONNECT): 577 B, rc 0.
 - host killed: `/tmp/xbulk.inet` gone, hev stopped, no xtun0 routes, the `# xbulk` line
-  removed from resolv.conf, the NCM path still 20.8 MB/s. A DNS lookup then takes 30 s
+  removed from resolv.conf, the NCM path still 20.8 MB/s. A DNS lookup then took 30 s
   because the only nameserver left (`10.148.184.194`, from the phone's tether DHCP) is
-  dead — that is the USB link's own state, not the tunnel's.
+  dead — fixed in round 5.
+
+## Round 5: latency, and DNS without a tunnel (2026-12-09)
+
+Transport, 64-byte echo through `xbulkd -e` (2000 samples, pyusb on macOS):
+min 0.17 ms, median 0.22 ms, p99 0.65 ms, max 1.46 ms. ICMP over NCM, 100 packets:
+min 0.70 ms, avg 0.98 ms, max 10.24 ms, stddev 0.94 ms.
+
+Application level: `busybox wget` against a python http.server on the Mac, 200 requests
+each (the ~10 ms floor is process start plus one HTTP request; the tunnel opens two TCP
+connections per request — the app's and the host's — which the player does not do):
+
+| Object | tunnel | NCM |
+|---|---|---|
+| 1 B | 11.80 ms | 10.05 ms |
+| 64 KB | 13.90 ms | 13.35 ms |
+| 4 MB | 125.5 ms (31.9 MB/s) | 211.0 ms (19.0 MB/s) |
+
+Steady state is what the player sees (one long-lived stream): 85 ms less per 4 MB, and
+a transport round trip about 4x lower. Nothing in the path batches: xbulkd flushes the
+USB transfer at the end of every epoll iteration, TCP_NODELAY on both ends, 4 x 256 KB
+requests always in flight, one thread per stream on the phone.
+
+DNS without a session: the phone's tether nameserver (`10.148.184.194`) stays in
+resolv.conf but the resolver is told `options timeout:1 attempts:1`, so a lookup that has
+nowhere to go fails in 3.0 s instead of 30 s (busybox retries three times; a single glibc
+getaddrinfo costs one timeout). With a DNS-capable session the line is
+`nameserver 127.0.0.1` and the options are removed: 0.19 s.
