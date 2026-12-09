@@ -27,6 +27,8 @@ frame with a 1-byte payload (9 bytes).
 |---|---|---|
 | 1 | HELLO | u32 version = 1, u32 window |
 | 2 | OPEN | u16 port: connect the new stream `sid` to 127.0.0.1:port on the peer |
+| 3 | CONNECT | u8 family (4/6), u8 0, u16 port (network order), address (4/16 bytes): glasses -> phone, open a TCP connection from the phone to that internet address |
+| 4 | OPENED | i32 errno (0 = connected): phone's answer to CONNECT |
 | 5 | DATA | bytes of stream `sid` |
 | 6 | CLOSE | none: the sender will send no more DATA on `sid` (its socket hit EOF) |
 | 7 | CREDIT | u32 n: the receiver has written n more bytes of `sid` to its socket |
@@ -59,3 +61,16 @@ frame with a 1-byte payload (9 bytes).
   (the media HTTP server of XREAL Stream).
 - The phone opens streams to the glasses' port 8764 (launcher control). The
   glasses accept OPEN only for ports in their allowlist (default 8764).
+
+## Internet for apps on the glasses
+
+`libxtun.so` (LD_PRELOAD, set by the launcher for apps when "Internet via Tunnel"
+is on) hands TCP connects to non-local addresses to xbulkd on 127.0.0.1:1081:
+a 20-byte request (u8 1, u8 family, u16 port BE, u8 addr[16]), then one byte back:
+0 connected, an errno from the phone, or 255 = no tunnel session (the library then
+runs the original connect, i.e. the USB network). xbulkd sends CONNECT and waits
+for OPENED. DNS and UDP stay on the USB network.
+
+On a rooted phone `xbulk-phone` (cast-cancel module) is the USB host side and also
+serves XREAL Stream: glasses OPEN :8765 goes to the phone's 127.0.0.1:8765, and
+127.0.0.1:18764 on the phone is forwarded to the glasses' :8764.

@@ -1,0 +1,599 @@
+/*
+ * xbulk-phone - phone side of the xbulk tunnel (PROTOCOL.md), for rooted phones.
+ * Runs from the cast-cancel Magisk/KernelSU module; without root XREAL Stream does
+ * the same for its own sessions.
+ *
+ *  - finds XREAL glasses that expose the tunnel interface (ff/58/01), claims it via
+ *    usbfs (root: no permission dialog), says HELLO and keeps the link with PINGs;
+ *  - CONNECT from the glasses (libxtun: apps' internet) -> TCP connect from the phone;
+ *  - OPEN :8765 from the glasses (XREAL Stream media) -> this phone's 127.0.0.1:8765;
+ *  - 127.0.0.1:18764 here -> the glasses' launcher :8764 (XREAL Stream control);
+ *  - re-scans every second, so unplug/replug and glasses reboots just reconnect.
+ *
+ * Build (NDK): aarch64-linux-android26-clang -O2 -static -o xbulk-phone xbulk-phone.c
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/usbdevice_fs.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE = 6, T_CREDIT = 7,
+       T_RESET = 8, T_PAD = 9, T_PING = 10 };
+#define HDR 8
+#define WINDOW (1024 * 1024)
+#define READ_MAX (16 * 1024)
+#define CTL_PORT 18764
+#define MEDIA_PORT 8765
+#define MAXS 256
+
+static int ufd = -1, ep_out, ep_in, ifnum;
+static size_t wmax = 256 * 1024;
+static pthread_mutex_t wlock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t tlock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int linked, dead;
+static volatile int64_t last_rx, last_tx;
+static uint32_t peer_window = 256 * 1024;
+static int verbose;
+
+static int64_t now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void logm(const char *fmt, ...)
+{
+	char t[32];
+	time_t now = time(NULL);
+	strftime(t, sizeof(t), "%m-%d %H:%M:%S", localtime(&now));
+	va_list ap;
+	fprintf(stderr, "%s xbulk-phone: ", t);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+}
+
+/* ---------------- streams ---------------- */
+struct stream {
+	int used, fd, refs;
+	uint16_t sid;
+	pthread_mutex_t m;
+	pthread_cond_t c;
+	uint32_t credit;          /* DATA we may send */
+	char *q;                  /* DATA from the glasses waiting for the socket */
+	size_t qlen;
+	int got_close, sent_close, gone;
+};
+static struct stream st[MAXS];
+
+static struct stream *st_get(uint16_t sid)
+{
+	struct stream *r = NULL;
+	pthread_mutex_lock(&tlock);
+	for (int i = 0; i < MAXS; i++)
+		if (st[i].used && st[i].sid == sid && !st[i].gone) { r = &st[i]; r->refs++; break; }
+	pthread_mutex_unlock(&tlock);
+	return r;
+}
+
+static void st_put(struct stream *s)
+{
+	pthread_mutex_lock(&tlock);
+	if (--s->refs == 0) {
+		close(s->fd);
+		free(s->q);
+		pthread_mutex_destroy(&s->m);
+		pthread_cond_destroy(&s->c);
+		memset(s, 0, sizeof(*s));
+	}
+	pthread_mutex_unlock(&tlock);
+}
+
+static struct stream *st_new(uint16_t sid, int fd)
+{
+	struct stream *r = NULL;
+	pthread_mutex_lock(&tlock);
+	for (int i = 0; i < MAXS; i++) {
+		if (st[i].used) continue;
+		r = &st[i];
+		memset(r, 0, sizeof(*r));
+		r->used = 1;
+		r->fd = fd;
+		r->sid = sid;
+		r->refs = 1;          /* the table */
+		r->credit = peer_window;
+		pthread_mutex_init(&r->m, NULL);
+		pthread_cond_init(&r->c, NULL);
+		break;
+	}
+	pthread_mutex_unlock(&tlock);
+	return r;
+}
+
+/* mark gone, wake the threads, drop the table reference */
+static void st_kill(struct stream *s)
+{
+	pthread_mutex_lock(&s->m);
+	int was = s->gone;
+	s->gone = 1;
+	pthread_cond_broadcast(&s->c);
+	pthread_mutex_unlock(&s->m);
+	if (was) return;
+	shutdown(s->fd, SHUT_RDWR);
+	st_put(s);
+}
+
+/* ---------------- USB ---------------- */
+static int bulk(int ep, void *buf, size_t len, int timeout)
+{
+	struct usbdevfs_bulktransfer bt = { .ep = (unsigned)ep, .len = (unsigned)len, .timeout = (unsigned)timeout, .data = buf };
+	return ioctl(ufd, USBDEVFS_BULK, &bt);
+}
+
+static int send_frame(int type, uint16_t sid, const void *pay, uint32_t len)
+{
+	size_t total = HDR + len, pad = total % 512 == 0 ? HDR + 1 : 0;
+	char stackbuf[64], *buf = total + pad <= sizeof(stackbuf) ? stackbuf : malloc(total + pad);
+	if (!buf) return -1;
+	buf[0] = (char)type; buf[1] = 0;
+	memcpy(buf + 2, &sid, 2);
+	memcpy(buf + 4, &len, 4);
+	if (len) memcpy(buf + HDR, pay, len);
+	if (pad) {
+		uint32_t one = 1;
+		buf[total] = T_PAD; buf[total + 1] = 0; buf[total + 2] = 0; buf[total + 3] = 0;
+		memcpy(buf + total + 4, &one, 4);
+		buf[total + 8] = 0;
+	}
+	int rc = 0;
+	pthread_mutex_lock(&wlock);
+	for (size_t pos = 0; pos < total + pad && !dead;) {
+		size_t n = total + pad - pos < wmax ? total + pad - pos : wmax;
+		int w = bulk(ep_out, buf + pos, n, 5000);
+		if (w < 0 && wmax > READ_MAX && (errno == EINVAL || errno == ENOMEM)) { wmax = READ_MAX; continue; }
+		if (w <= 0) { rc = -1; dead = 1; break; }
+		pos += (size_t)w;
+	}
+	last_tx = now_ms();
+	pthread_mutex_unlock(&wlock);
+	if (buf != stackbuf) free(buf);
+	return rc;
+}
+
+/* ---------------- stream threads ---------------- */
+static void *pump(void *arg)   /* socket -> DATA */
+{
+	struct stream *s = arg;
+	size_t cap = 256 * 1024 - 64;
+	char *buf = malloc(cap);
+	while (buf) {
+		pthread_mutex_lock(&s->m);
+		while (!s->credit && !s->gone) pthread_cond_wait(&s->c, &s->m);
+		size_t n = s->credit < cap ? s->credit : cap;
+		int gone = s->gone;
+		pthread_mutex_unlock(&s->m);
+		if (gone) break;
+		ssize_t r = read(s->fd, buf, n);
+		if (r == 0) {
+			send_frame(T_CLOSE, s->sid, NULL, 0);
+			pthread_mutex_lock(&s->m);
+			s->sent_close = 1;
+			int done = s->got_close && !s->qlen;
+			pthread_mutex_unlock(&s->m);
+			if (done) st_kill(s);
+			break;
+		}
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			pthread_mutex_lock(&s->m);
+			int g = s->gone;
+			pthread_mutex_unlock(&s->m);
+			if (!g) { send_frame(T_RESET, s->sid, NULL, 0); st_kill(s); }
+			break;
+		}
+		pthread_mutex_lock(&s->m);
+		s->credit -= (uint32_t)r;
+		pthread_mutex_unlock(&s->m);
+		if (send_frame(T_DATA, s->sid, buf, (uint32_t)r) < 0) break;
+	}
+	free(buf);
+	st_put(s);
+	return NULL;
+}
+
+static void *drain(void *arg)  /* queued DATA -> socket, CREDIT back */
+{
+	struct stream *s = arg;
+	char *buf = malloc(WINDOW);
+	while (buf) {
+		pthread_mutex_lock(&s->m);
+		while (!s->qlen && !s->gone && !(s->got_close)) pthread_cond_wait(&s->c, &s->m);
+		if (s->gone) { pthread_mutex_unlock(&s->m); break; }
+		if (!s->qlen && s->got_close) {
+			int done = s->sent_close;
+			pthread_mutex_unlock(&s->m);
+			shutdown(s->fd, SHUT_WR);
+			if (done) st_kill(s);
+			break;
+		}
+		size_t n = s->qlen;
+		memcpy(buf, s->q, n);
+		s->qlen = 0;
+		pthread_mutex_unlock(&s->m);
+		size_t off = 0;
+		while (off < n) {
+			ssize_t w = write(s->fd, buf + off, n - off);
+			if (w < 0 && errno == EINTR) continue;
+			if (w <= 0) break;
+			off += (size_t)w;
+		}
+		if (off < n) { send_frame(T_RESET, s->sid, NULL, 0); st_kill(s); break; }
+		uint32_t a = (uint32_t)n;
+		send_frame(T_CREDIT, s->sid, &a, 4);
+	}
+	free(buf);
+	st_put(s);
+	return NULL;
+}
+
+static void st_start(struct stream *s)
+{
+	int one = 1;
+	setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	pthread_t t;
+	pthread_attr_t a;
+	pthread_attr_init(&a);
+	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+	pthread_mutex_lock(&tlock);
+	s->refs += 2;
+	pthread_mutex_unlock(&tlock);
+	pthread_create(&t, &a, pump, s);
+	pthread_create(&t, &a, drain, s);
+	pthread_attr_destroy(&a);
+}
+
+/* ---------------- opening connections ---------------- */
+struct opener { uint16_t sid; int fam, port; unsigned char addr[16]; int connect_frame; };
+
+static int tcp_connect(int fam, const unsigned char *addr, int port_be, int timeout_ms, int *err)
+{
+	int fd = socket(fam == 6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd < 0) { *err = errno; return -1; }
+	struct sockaddr_storage ss;
+	socklen_t len;
+	memset(&ss, 0, sizeof(ss));
+	if (fam == 6) {
+		struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+		a->sin6_family = AF_INET6;
+		a->sin6_port = (in_port_t)port_be;
+		memcpy(&a->sin6_addr, addr, 16);
+		len = sizeof(*a);
+	} else {
+		struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+		a->sin_family = AF_INET;
+		a->sin_port = (in_port_t)port_be;
+		memcpy(&a->sin_addr, addr, 4);
+		len = sizeof(*a);
+	}
+	if (connect(fd, (struct sockaddr *)&ss, len) < 0 && errno != EINPROGRESS) { *err = errno; close(fd); return -1; }
+	struct pollfd p = { .fd = fd, .events = POLLOUT };
+	if (poll(&p, 1, timeout_ms) <= 0) { *err = ETIMEDOUT; close(fd); return -1; }
+	int e = 0;
+	socklen_t el = sizeof(e);
+	getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el);
+	if (e) { *err = e; close(fd); return -1; }
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+	*err = 0;
+	return fd;
+}
+
+static void *opener(void *arg)
+{
+	struct opener *o = arg;
+	int err = 0;
+	int fd = tcp_connect(o->fam, o->addr, o->port, 15000, &err);
+	if (verbose) {
+		char a[64] = "?";
+		inet_ntop(o->fam == 6 ? AF_INET6 : AF_INET, o->addr, a, sizeof(a));
+		logm("stream %04x: %s %s:%d -> %s", o->sid, o->connect_frame ? "internet" : "media", a,
+		     ntohs((uint16_t)o->port), err ? strerror(err) : "ok");
+	}
+	struct stream *s = fd >= 0 ? st_new(o->sid, fd) : NULL;
+	if (fd >= 0 && !s) { close(fd); err = EMFILE; }
+	if (o->connect_frame) {
+		int32_t e = err;
+		send_frame(T_OPENED, o->sid, &e, 4);
+	} else if (!s) {
+		send_frame(T_RESET, o->sid, NULL, 0);
+	}
+	if (s) st_start(s);
+	free(o);
+	return NULL;
+}
+
+static void spawn_opener(struct opener *o)
+{
+	pthread_t t;
+	pthread_attr_t a;
+	pthread_attr_init(&a);
+	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&t, &a, opener, o) != 0) free(o);
+	pthread_attr_destroy(&a);
+}
+
+/* ---------------- frames from the glasses ---------------- */
+static void handle(int type, uint16_t sid, const unsigned char *p, uint32_t len)
+{
+	last_rx = now_ms();
+	if (type == T_HELLO) {
+		uint32_t v, w;
+		if (len < 8) return;
+		memcpy(&v, p, 4);
+		memcpy(&w, p + 4, 4);
+		if (v != 1) return;
+		peer_window = w;
+		linked = 1;
+		return;
+	}
+	if (!linked) return;
+	struct stream *s;
+	switch (type) {
+	case T_CONNECT: {
+		if (len < 8 || (p[0] != 4 && p[0] != 6) || (p[0] == 6 && len < 20)) { send_frame(T_OPENED, sid, &(int32_t){ EINVAL }, 4); return; }
+		struct opener *o = calloc(1, sizeof(*o));
+		if (!o) return;
+		o->sid = sid; o->fam = p[0]; o->connect_frame = 1;
+		memcpy(&o->port, p + 2, 2);
+		memcpy(o->addr, p + 4, p[0] == 4 ? 4 : 16);
+		spawn_opener(o);
+		return;
+	}
+	case T_OPEN: {
+		uint16_t port = 0;
+		if (len >= 2) memcpy(&port, p, 2);
+		if (port != MEDIA_PORT || (sid & 0x8000)) { send_frame(T_RESET, sid, NULL, 0); return; }
+		struct opener *o = calloc(1, sizeof(*o));
+		if (!o) return;
+		o->sid = sid; o->fam = 4; o->port = htons(MEDIA_PORT);
+		o->addr[0] = 127; o->addr[3] = 1;
+		spawn_opener(o);
+		return;
+	}
+	case T_DATA:
+		if (!(s = st_get(sid))) { send_frame(T_RESET, sid, NULL, 0); return; }
+		pthread_mutex_lock(&s->m);
+		if (!s->q) s->q = malloc(WINDOW);
+		int bad = !s->q || s->qlen + len > WINDOW;
+		if (!bad) { memcpy(s->q + s->qlen, p, len); s->qlen += len; pthread_cond_broadcast(&s->c); }
+		pthread_mutex_unlock(&s->m);
+		if (bad) { send_frame(T_RESET, sid, NULL, 0); st_kill(s); }
+		st_put(s);
+		return;
+	case T_CLOSE:
+		if (!(s = st_get(sid))) return;
+		pthread_mutex_lock(&s->m);
+		s->got_close = 1;
+		pthread_cond_broadcast(&s->c);
+		pthread_mutex_unlock(&s->m);
+		st_put(s);
+		return;
+	case T_CREDIT:
+		if (len < 4 || !(s = st_get(sid))) return;
+		uint32_t n;
+		memcpy(&n, p, 4);
+		pthread_mutex_lock(&s->m);
+		s->credit += n;
+		pthread_cond_broadcast(&s->c);
+		pthread_mutex_unlock(&s->m);
+		st_put(s);
+		return;
+	case T_RESET:
+		if ((s = st_get(sid))) { st_kill(s); st_put(s); }
+		return;
+	default:
+		return;
+	}
+}
+
+/* ---------------- control listener for XREAL Stream ---------------- */
+static int ctl_fd = -1;
+static uint16_t next_sid = 0x8001;
+
+static void *ctl_thread(void *arg)
+{
+	(void)arg;
+	while (!dead) {
+		int c = accept4(ctl_fd, NULL, NULL, SOCK_CLOEXEC);
+		if (c < 0) { if (dead) break; continue; }
+		uint16_t sid = next_sid;
+		next_sid = next_sid >= 0xffff ? 0x8001 : next_sid + 1;
+		struct stream *s = st_new(sid, c);
+		if (!s) { close(c); continue; }
+		uint16_t port = 8764;
+		send_frame(T_OPEN, sid, &port, 2);
+		st_start(s);
+	}
+	return NULL;
+}
+
+static void *ping_thread(void *arg)
+{
+	(void)arg;
+	while (!dead) {
+		usleep(500000);
+		if (now_ms() - last_tx >= 1000) send_frame(T_PING, 0, NULL, 0);
+	}
+	return NULL;
+}
+
+/* ---------------- device discovery ---------------- */
+static int read_hex(const char *dir, const char *name)
+{
+	char p[512], b[32];
+	snprintf(p, sizeof(p), "%s/%s", dir, name);
+	int fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, b, sizeof(b) - 1);
+	close(fd);
+	if (n <= 0) return -1;
+	b[n] = 0;
+	return (int)strtol(b, NULL, 16);
+}
+
+static int read_dec(const char *dir, const char *name)
+{
+	char p[512], b[32];
+	snprintf(p, sizeof(p), "%s/%s", dir, name);
+	int fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, b, sizeof(b) - 1);
+	close(fd);
+	if (n <= 0) return -1;
+	b[n] = 0;
+	return atoi(b);
+}
+
+/* 0 and fills node/ifnum/eps when glasses with the tunnel interface are attached */
+static int find_glasses(char *node, size_t nodelen)
+{
+	DIR *d = opendir("/sys/bus/usb/devices");
+	if (!d) return -1;
+	struct dirent *e;
+	int found = -1;
+	while ((e = readdir(d)) && found < 0) {
+		if (!strchr(e->d_name, ':')) continue;          /* interfaces are "1-1:1.N" */
+		char idir[300], ddir[300];
+		snprintf(idir, sizeof(idir), "/sys/bus/usb/devices/%s", e->d_name);
+		if (read_hex(idir, "bInterfaceClass") != 0xff || read_hex(idir, "bInterfaceSubClass") != 0x58 ||
+		    read_hex(idir, "bInterfaceProtocol") != 0x01)
+			continue;
+		snprintf(ddir, sizeof(ddir), "/sys/bus/usb/devices/%.*s", (int)(strchr(e->d_name, ':') - e->d_name), e->d_name);
+		if (read_hex(ddir, "idVendor") != 0x3318) continue;
+		int bus = read_dec(ddir, "busnum"), dev = read_dec(ddir, "devnum");
+		ifnum = read_hex(idir, "bInterfaceNumber");
+		ep_out = ep_in = 0;
+		DIR *x = opendir(idir);
+		struct dirent *f;
+		while (x && (f = readdir(x))) {
+			if (strncmp(f->d_name, "ep_", 3)) continue;
+			int a = (int)strtol(f->d_name + 3, NULL, 16);
+			if (a & 0x80) ep_in = a; else if (a) ep_out = a;
+		}
+		if (x) closedir(x);
+		if (bus > 0 && dev > 0 && ep_in && ep_out) {
+			snprintf(node, nodelen, "/dev/bus/usb/%03d/%03d", bus, dev);
+			found = 0;
+		}
+	}
+	closedir(d);
+	return found;
+}
+
+/* ---------------- session ---------------- */
+static void session(const char *node)
+{
+	ufd = open(node, O_RDWR | O_CLOEXEC);
+	if (ufd < 0) { logm("open %s: %s", node, strerror(errno)); return; }
+	unsigned int itf = (unsigned)ifnum;
+	if (ioctl(ufd, USBDEVFS_CLAIMINTERFACE, &itf) < 0) {
+		/* XREAL Stream may hold it (no root path): leave it to the app */
+		if (verbose) logm("claim %s if %d: %s", node, ifnum, strerror(errno));
+		close(ufd);
+		ufd = -1;
+		return;
+	}
+	dead = 0;
+	linked = 0;
+	wmax = 256 * 1024;
+	last_rx = last_tx = now_ms();
+	uint32_t h[2] = { 1, WINDOW };
+	send_frame(T_HELLO, 0, h, 8);
+
+	unsigned char *rb = malloc(READ_MAX), *acc = malloc(HDR + WINDOW + READ_MAX);
+	size_t have = 0;
+	pthread_t pt = 0, ct = 0;
+	int64_t hello_by = now_ms() + 1500;
+	while (rb && acc && !dead) {
+		int n = bulk(ep_in, rb, READ_MAX, 1000);
+		if (n < 0) {
+			if (errno == ENODEV || errno == ESHUTDOWN || errno == EPROTO || errno == EPIPE) break;
+			if (!linked && now_ms() > hello_by) { logm("no HELLO from the glasses"); break; }
+			if (linked && now_ms() - last_rx > 3000) { logm("glasses silent for 3 s"); break; }
+			continue;
+		}
+		if (have + (size_t)n > HDR + WINDOW + READ_MAX) break;
+		memcpy(acc + have, rb, (size_t)n);
+		have += (size_t)n;
+		size_t off = 0;
+		while (have - off >= HDR) {
+			uint16_t sid;
+			uint32_t len;
+			memcpy(&sid, acc + off + 2, 2);
+			memcpy(&len, acc + off + 4, 4);
+			if (len > WINDOW) { dead = 1; break; }
+			if (have - off < HDR + len) break;
+			int was = linked;
+			handle(acc[off], sid, acc + off + HDR, len);
+			off += HDR + len;
+			if (!was && linked) {
+				logm("linked (%s), glasses window %u KB", node, peer_window / 1024);
+				ctl_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+				int one = 1;
+				setsockopt(ctl_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+				struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(CTL_PORT),
+							 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+				if (bind(ctl_fd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(ctl_fd, 8) == 0)
+					pthread_create(&ct, NULL, ctl_thread, NULL);
+				else { close(ctl_fd); ctl_fd = -1; }
+				pthread_create(&pt, NULL, ping_thread, NULL);
+			}
+		}
+		if (off) { memmove(acc, acc + off, have - off); have -= off; }
+	}
+	dead = 1;
+	linked = 0;
+	if (ctl_fd >= 0) { shutdown(ctl_fd, SHUT_RDWR); close(ctl_fd); ctl_fd = -1; }
+	if (ct) pthread_join(ct, NULL);
+	if (pt) pthread_join(pt, NULL);
+	pthread_mutex_lock(&tlock);
+	int ids[MAXS], k = 0;
+	for (int i = 0; i < MAXS; i++) if (st[i].used && !st[i].gone) ids[k++] = st[i].sid;
+	pthread_mutex_unlock(&tlock);
+	for (int i = 0; i < k; i++) { struct stream *s = st_get((uint16_t)ids[i]); if (s) { st_kill(s); st_put(s); } }
+	free(rb);
+	free(acc);
+	ioctl(ufd, USBDEVFS_RELEASEINTERFACE, &itf);
+	close(ufd);
+	ufd = -1;
+	logm("session ended");
+}
+
+int main(int argc, char **argv)
+{
+	for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-v")) verbose = 1;
+	signal(SIGPIPE, SIG_IGN);
+	logm("started");
+	char node[64];
+	for (;;) {
+		if (find_glasses(node, sizeof(node)) == 0) session(node);
+		sleep(1);
+	}
+}
