@@ -370,11 +370,14 @@ static void handle(int type, uint16_t sid, const unsigned char *p, uint32_t len)
 		uint16_t port = 0;
 		if (len >= 2) memcpy(&port, p, 2);
 		if (port != MEDIA_PORT || (sid & 0x8000)) { send_frame(T_RESET, sid, NULL, 0); return; }
-		struct opener *o = calloc(1, sizeof(*o));
-		if (!o) return;
-		o->sid = sid; o->fam = 4; o->port = htons(MEDIA_PORT);
-		o->addr[0] = 127; o->addr[3] = 1;
-		spawn_opener(o);
+		/* connect here, before the next frame: the player's request follows OPEN at once
+		 * and must find the stream (a loopback connect completes or fails immediately) */
+		unsigned char lo[16] = { 127, 0, 0, 1 };
+		int err = 0, fd = tcp_connect(4, lo, htons(MEDIA_PORT), 500, &err);
+		struct stream *ns = fd >= 0 ? st_new(sid, fd) : NULL;
+		if (fd >= 0 && !ns) close(fd);
+		if (!ns) { send_frame(T_RESET, sid, NULL, 0); return; }
+		st_start(ns);
 		return;
 	}
 	case T_DATA:
