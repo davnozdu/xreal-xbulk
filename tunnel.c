@@ -13,19 +13,23 @@
 #include <sys/eventfd.h>
 
 enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE = 6, T_CREDIT = 7, T_RESET = 8, T_PAD = 9, T_PING = 10,
-       T_DNSQ = 11, T_DNSA = 12 };
+       T_DNSQ = 11, T_DNSA = 12, T_UDPOPEN = 13, T_UDP = 14 };
 #define HDR 8
 #define PROTO_VERSION 1
 #define WINDOW (1024 * 1024)          /* what we accept per stream */
 #define MAXPAY WINDOW                  /* largest frame payload we accept */
 #define CREDIT_STEP (128 * 1024)
-#define MAXS 64
+#define MAXS 256
 #define CTRL_MAX (64 * 1024)
 #define PADRES 16                      /* room kept for a PAD frame */
 #define APP_FLAG "/tmp/xbulk.app"
 #define DNS_FLAG "/tmp/xbulk.dns"   /* libxtun sends DNS queries to us while this exists */
 #define DNS_PORT 1053
 #define HELLO_DNS 1u                 /* HELLO feature bit: the phone answers T_DNSQ */
+#define HELLO_UDP 2u                 /* HELLO feature bit: the phone relays UDP flows */
+#define UDP_FLAG "/tmp/xbulk.udp"   /* libxtun hands UDP to us while this exists */
+#define MAXU 128
+#define UDP_IDLE_MS 120000
 #define TAG_EVFD 1
 #define TAG_EP0 2
 #define TAG_LISTEN 3
@@ -33,6 +37,7 @@ enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE
 #define TAG_DNS 5
 #define REDIR_HDR 20           /* libxtun request: u8 ver, u8 family, u16 port (BE), u8 addr[16] */
 #define TAG_STREAM 16
+#define TAG_UDP (TAG_STREAM + MAXS)
 
 struct stream {
 	int used, fd, connecting, port;
@@ -45,6 +50,7 @@ struct stream {
 	int wait_hdr;            /* redirect: still reading the libxtun request */
 	int wait_open;           /* redirect: CONNECT sent, waiting for OPENED */
 	int async;               /* redirect for a non-blocking connect: no result byte */
+	int is_udp;              /* redirect: a UDP flow request (version 3), see uflow */
 	size_t hdr_len;
 	unsigned char hdr[REDIR_HDR];
 	int peer_closed;         /* CLOSE received: shut the socket's write side when q drains */
@@ -54,7 +60,16 @@ struct stream {
 
 static struct stream st[MAXS];
 static int epfd, evfd, t_ep0, t_out, t_in, lfd = -1, rfd = -1, dfd = -1;
-static int peer_dns;
+static int peer_dns, peer_udp;
+/* UDP flows: an app's datagrams to one internet address go to a relay socket here
+ * (127.0.0.1:<port>), travel as T_UDP and leave the phone from a socket connected there */
+static struct uflow {
+	int used, fd, wait;
+	uint16_t sid;
+	struct sockaddr_storage app;   /* where the app's datagrams came from */
+	socklen_t applen;
+	int64_t last;
+} uf[MAXU];
 /* DNS queries waiting for the phone: tag (frame sid) -> who asked */
 #define DNS_PEND 64
 static struct { uint16_t tag; int used; struct sockaddr_storage from; socklen_t fromlen; } dpend[DNS_PEND];
@@ -212,6 +227,66 @@ static void st_reset(struct stream *s, int tell)
 	st_free(s);
 }
 
+static struct uflow *ufind(uint16_t sid)
+{
+	for (int i = 0; i < MAXU; i++)
+		if (uf[i].used && uf[i].sid == sid) return &uf[i];
+	return NULL;
+}
+
+static int sid_free(uint16_t sid) { return !st_find(sid) && !ufind(sid); }
+
+static void ufree(struct uflow *u, int tell)
+{
+	if (tell && linked) tx_frame(T_RESET, u->sid, NULL, 0);
+	if (verbose) logm("udp %04x closed", u->sid);
+	close(u->fd);
+	memset(u, 0, sizeof(*u));
+	u->fd = -1;
+}
+
+/* a relay socket for a new flow: 127.0.0.1:<ephemeral>; 0 port on failure */
+static struct uflow *uflow_new(uint16_t sid)
+{
+	for (int i = 0; i < MAXU; i++) {
+		if (uf[i].used) continue;
+		int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0) { if (fd >= 0) close(fd); return NULL; }
+		struct epoll_event e = { .events = EPOLLIN };
+		e.data.u32 = TAG_UDP + (uint32_t)i;
+		if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &e) < 0) { close(fd); return NULL; }
+		uf[i] = (struct uflow){ .used = 1, .fd = fd, .wait = 1, .sid = sid, .last = now_ms() };
+		return &uf[i];
+	}
+	return NULL;
+}
+
+static uint16_t uflow_port(struct uflow *u)
+{
+	struct sockaddr_in a;
+	socklen_t l = sizeof(a);
+	return getsockname(u->fd, (struct sockaddr *)&a, &l) == 0 ? ntohs(a.sin_port) : 0;
+}
+
+/* datagrams from the app -> T_UDP; dropped (as UDP may be) when the queue is busy */
+static void udp_event(struct uflow *u)
+{
+	unsigned char b[65536];
+	for (;;) {
+		struct sockaddr_storage from;
+		socklen_t fl = sizeof(from);
+		ssize_t n = recvfrom(u->fd, b, sizeof(b), MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
+		if (n < 0) return;
+		if (!linked || u->wait) continue;
+		u->app = from;
+		u->applen = fl;
+		u->last = now_ms();
+		if (ctrlq_len + HDR + (size_t)n > CTRL_MAX / 2) continue;
+		tx_frame(T_UDP, u->sid, b, (uint32_t)n);
+	}
+}
+
 static struct stream *st_find(uint16_t sid)
 {
 	for (int i = 0; i < MAXS; i++)
@@ -321,7 +396,27 @@ static void st_event(struct stream *s, uint32_t ev)
 		s->hdr_len += (size_t)r;
 		if (s->hdr_len < REDIR_HDR) return;
 		int fam = s->hdr[1];
-		if ((s->hdr[0] != 1 && s->hdr[0] != 2) || (fam != 4 && fam != 6)) { st_free(s); return; }
+		if (s->hdr[0] < 1 || s->hdr[0] > 3 || (fam != 4 && fam != 6)) { st_free(s); return; }
+		if (s->hdr[0] == 3) {
+			/* UDP flow: answer later (T_OPENED) with status + relay port */
+			struct uflow *u = peer_udp ? uflow_new(s->sid) : NULL;
+			if (!u) {
+				unsigned char no = 255;
+				if (write(s->fd, &no, 1) < 0) {}
+				st_free(s);
+				return;
+			}
+			unsigned char pay[20];
+			pay[0] = (unsigned char)fam; pay[1] = 0;
+			memcpy(pay + 2, s->hdr + 2, 2);
+			memcpy(pay + 4, s->hdr + 4, fam == 4 ? 4 : 16);
+			s->is_udp = 1;
+			s->wait_hdr = 0;
+			s->wait_open = 1;
+			tx_frame(T_UDPOPEN, s->sid, pay, fam == 4 ? 8 : 20);
+			st_update(s);
+			return;
+		}
 		/* version 2 = the app's socket is non-blocking: answer "accepted" now and let the
 		 * app's own timeout run; a failed connect then shows up as a reset connection */
 		s->async = s->hdr[0] == 2;
@@ -427,6 +522,9 @@ static void session_end(const char *why)
 	linked = 0;
 	peer_dns = 0;
 	unlink(DNS_FLAG);
+	peer_udp = 0;
+	unlink(UDP_FLAG);
+	for (int i = 0; i < MAXU; i++) if (uf[i].used) ufree(&uf[i], 0);
 	session_reset_streams();
 	unlink(APP_FLAG);
 	update_all();
@@ -456,7 +554,11 @@ static void handle_frame(const char *f)
 		peer_dns = len >= 12 && (rd32(pay + 8) & HELLO_DNS) && dfd >= 0;
 		memset(dpend, 0, sizeof(dpend));
 		if (peer_dns && (fd = open(DNS_FLAG, O_CREAT | O_WRONLY | O_TRUNC, 0644)) >= 0) close(fd);
-		logm("app session up, peer window %u KB%s", peer_window / 1024, peer_dns ? ", DNS via the phone" : "");
+		for (int i = 0; i < MAXU; i++) if (uf[i].used) ufree(&uf[i], 0);
+		peer_udp = len >= 12 && (rd32(pay + 8) & HELLO_UDP) && rfd >= 0;
+		if (peer_udp && (fd = open(UDP_FLAG, O_CREAT | O_WRONLY | O_TRUNC, 0644)) >= 0) close(fd);
+		logm("app session up, peer window %u KB%s%s", peer_window / 1024, peer_dns ? ", DNS via the phone" : "",
+		     peer_udp ? ", UDP via the phone" : "");
 		return;
 	}
 	if (!linked) return;
@@ -479,7 +581,16 @@ static void handle_frame(const char *f)
 		break;
 	}
 	case T_OPENED:
-		if (s && s->wait_open && s->async) {
+		if (s && s->wait_open && s->is_udp) {
+			int32_t err = len >= 4 ? (int32_t)rd32(pay) : 111;
+			struct uflow *u = ufind(sid);
+			uint16_t port = u ? uflow_port(u) : 0;
+			unsigned char ans[3] = { (unsigned char)(err == 0 && port ? 0 : (err > 0 && err < 255 ? err : 111)),
+						 (unsigned char)(port >> 8), (unsigned char)port };
+			if (write(s->fd, ans, 3) != 3 || ans[0]) { if (u) ufree(u, ans[0] == 0 || err == 0); }
+			else u->wait = 0;
+			st_free(s);   /* the request socket; the flow keeps the sid */
+		} else if (s && s->wait_open && s->async) {
 			int32_t err = len >= 4 ? (int32_t)rd32(pay) : 111;
 			if (err != 0) {
 				struct linger lg = { 1, 0 };   /* RST: the app sees ECONNRESET */
@@ -509,7 +620,15 @@ static void handle_frame(const char *f)
 		break;
 	case T_RESET:
 		if (s) st_reset(s, 0);
+		else { struct uflow *u = ufind(sid); if (u) ufree(u, 0); }
 		break;
+	case T_UDP: {
+		struct uflow *u = ufind(sid);
+		if (!u) { tx_frame(T_RESET, sid, NULL, 0); break; }
+		u->last = now_ms();
+		if (u->applen && sendto(u->fd, pay, len, MSG_DONTWAIT, (struct sockaddr *)&u->app, u->applen) < 0) {}
+		break;
+	}
 	default:  /* PAD, PING, unknown */
 		break;
 	}
@@ -635,7 +754,7 @@ static void do_accept(void)
 	for (int k = 0; k < 0x7fff && !sid; k++) {
 		uint16_t c = next_sid;
 		next_sid = next_sid >= 0x7fff ? 1 : next_sid + 1;
-		if (!st_find(c)) sid = c;
+		if (sid_free(c)) sid = c;
 	}
 	struct stream *s = sid ? st_new(fd, sid) : NULL;
 	if (!s) { close(fd); return; }
@@ -661,7 +780,7 @@ static void do_accept_redir(void)
 	for (int k = 0; k < 0x7fff && !sid; k++) {
 		uint16_t c = next_sid;
 		next_sid = next_sid >= 0x7fff ? 1 : next_sid + 1;
-		if (!st_find(c)) sid = c;
+		if (sid_free(c)) sid = c;
 	}
 	struct stream *s = sid ? st_new(fd, sid) : NULL;
 	if (!s) {
@@ -695,7 +814,7 @@ static void do_dns(void)
 	}
 }
 
-static void on_term(int sig) { (void)sig; unlink(APP_FLAG); unlink(DNS_FLAG); _exit(0); }
+static void on_term(int sig) { (void)sig; unlink(APP_FLAG); unlink(DNS_FLAG); unlink(UDP_FLAG); _exit(0); }
 
 static int tunnel_run(int ep0, int ep1, int ep2)
 {
@@ -707,6 +826,8 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 	if (!carry || io_setup_(2 * (unsigned)NREQ, &actx) < 0) { logm("io_setup: %s", strerror(errno)); return 1; }
 	unlink(APP_FLAG);
 	unlink(DNS_FLAG);
+	unlink(UDP_FLAG);
+	for (int i = 0; i < MAXU; i++) uf[i].fd = -1;
 	signal(SIGTERM, on_term);
 	signal(SIGINT, on_term);
 	fcntl(ep0, F_SETFL, fcntl(ep0, F_GETFL) | O_NONBLOCK);
@@ -764,6 +885,8 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 			else if (tag == TAG_LISTEN) do_accept();
 			else if (tag == TAG_REDIR) do_accept_redir();
 			else if (tag == TAG_DNS) do_dns();
+			else if (tag >= TAG_UDP && tag < TAG_UDP + MAXU && uf[tag - TAG_UDP].used)
+				udp_event(&uf[tag - TAG_UDP]);
 			else if (tag >= TAG_STREAM && tag < TAG_STREAM + MAXS && st[tag - TAG_STREAM].used)
 				st_event(&st[tag - TAG_STREAM], evs[k].events);
 		}
@@ -775,6 +898,8 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 		tx_submit();
 		if (t >= stat_at) {
 			stat_at = t + 1000;
+			for (int i = 0; i < MAXU; i++)
+				if (uf[i].used && t - uf[i].last > UDP_IDLE_MS) ufree(&uf[i], 1);
 			if (t_out_bytes != po || t_in_bytes != pi)
 				logm("data: to glasses %.1f MB/s, to host %.1f MB/s",
 				     (t_out_bytes - po) / 1048576.0, (t_in_bytes - pi) / 1048576.0);

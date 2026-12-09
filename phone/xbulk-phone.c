@@ -10,6 +10,7 @@
  *  - 127.0.0.1:18764 here -> the glasses' launcher :8764 (XREAL Stream control);
  *  - re-scans every second, so unplug/replug and glasses reboots just reconnect.
  *
+ *  - UDP flows of the glasses' apps (T_UDPOPEN/T_UDP) -> a connected UDP socket here;
  *  - DNS queries from the glasses (T_DNSQ) -> Android's own resolver (private DNS, VPN).
  *
  * Build (NDK): aarch64-linux-android29-clang -O2 -o xbulk-phone xbulk-phone.c -landroid
@@ -37,8 +38,12 @@
 #include <unistd.h>
 
 enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE = 6, T_CREDIT = 7,
-       T_RESET = 8, T_PAD = 9, T_PING = 10, T_DNSQ = 11, T_DNSA = 12 };
+       T_RESET = 8, T_PAD = 9, T_PING = 10, T_DNSQ = 11, T_DNSA = 12,
+       T_UDPOPEN = 13, T_UDP = 14 };
 #define HELLO_DNS 1u
+#define HELLO_UDP 2u
+#define MAXU 256
+#define UDP_IDLE_MS 180000
 #define HDR 8
 #define WINDOW (1024 * 1024)
 #define READ_MAX (16 * 1024)
@@ -333,6 +338,103 @@ static void *opener(void *arg)
 	return NULL;
 }
 
+/* ---------------- UDP flows ---------------- */
+static struct uflow { int used, fd, gone; uint16_t sid; int64_t last; } uf[MAXU];
+
+static void *udp_thread(void *arg)
+{
+	struct uflow *u = arg;
+	unsigned char b[65536];
+	for (;;) {
+		pthread_mutex_lock(&tlock);
+		int gone = u->gone || dead, fd = u->fd;
+		int64_t last = u->last;
+		pthread_mutex_unlock(&tlock);
+		if (gone) break;
+		if (now_ms() - last > UDP_IDLE_MS) { send_frame(T_RESET, u->sid, NULL, 0); break; }
+		struct pollfd p = { .fd = fd, .events = POLLIN };
+		if (poll(&p, 1, 1000) <= 0) continue;
+		ssize_t n = recv(fd, b, sizeof(b), MSG_DONTWAIT);
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EINTR || errno == ECONNREFUSED) continue;  /* ICMP: keep the flow */
+			break;
+		}
+		pthread_mutex_lock(&tlock);
+		u->last = now_ms();
+		pthread_mutex_unlock(&tlock);
+		send_frame(T_UDP, u->sid, b, (uint32_t)n);
+	}
+	pthread_mutex_lock(&tlock);
+	close(u->fd);
+	memset(u, 0, sizeof(*u));
+	pthread_mutex_unlock(&tlock);
+	return NULL;
+}
+
+static struct uflow *ufind_locked(uint16_t sid)
+{
+	for (int i = 0; i < MAXU; i++) if (uf[i].used && !uf[i].gone && uf[i].sid == sid) return &uf[i];
+	return NULL;
+}
+
+static void udp_open(uint16_t sid, const unsigned char *p, uint32_t len)
+{
+	int32_t err = EINVAL;
+	if (len >= 8 && (p[0] == 4 || (p[0] == 6 && len >= 20))) {
+		int fam = p[0] == 6 ? AF_INET6 : AF_INET;
+		struct sockaddr_storage ss;
+		socklen_t sl;
+		memset(&ss, 0, sizeof(ss));
+		if (fam == AF_INET6) {
+			struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+			a->sin6_family = AF_INET6;
+			memcpy(&a->sin6_port, p + 2, 2);
+			memcpy(&a->sin6_addr, p + 4, 16);
+			sl = sizeof(*a);
+		} else {
+			struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+			a->sin_family = AF_INET;
+			memcpy(&a->sin_port, p + 2, 2);
+			memcpy(&a->sin_addr, p + 4, 4);
+			sl = sizeof(*a);
+		}
+		int fd = socket(fam, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		if (fd < 0 || connect(fd, (struct sockaddr *)&ss, sl) < 0) {
+			err = errno;
+			if (fd >= 0) close(fd);
+		} else {
+			struct uflow *u = NULL;
+			pthread_mutex_lock(&tlock);
+			if (!ufind_locked(sid))
+				for (int i = 0; i < MAXU && !u; i++)
+					if (!uf[i].used) { u = &uf[i]; *u = (struct uflow){ .used = 1, .fd = fd, .sid = sid, .last = now_ms() }; }
+			pthread_mutex_unlock(&tlock);
+			pthread_t t;
+			pthread_attr_t a;
+			pthread_attr_init(&a);
+			pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+			if (!u) { close(fd); err = EMFILE; }
+			else if (pthread_create(&t, &a, udp_thread, u) != 0) {
+				pthread_mutex_lock(&tlock); memset(u, 0, sizeof(*u)); pthread_mutex_unlock(&tlock);
+				close(fd);
+				err = EAGAIN;
+			} else err = 0;
+			pthread_attr_destroy(&a);
+		}
+	}
+	send_frame(T_OPENED, sid, &err, 4);
+}
+
+/* true when sid was a UDP flow (now closed) */
+static int udp_close(uint16_t sid)
+{
+	pthread_mutex_lock(&tlock);
+	struct uflow *u = ufind_locked(sid);
+	if (u) { u->gone = 1; shutdown(u->fd, SHUT_RDWR); }
+	pthread_mutex_unlock(&tlock);
+	return u != NULL;
+}
+
 /* ---------------- DNS ---------------- */
 struct dnsq { uint16_t tag; uint32_t len; unsigned char q[]; };
 
@@ -395,6 +497,19 @@ static void handle(int type, uint16_t sid, const unsigned char *p, uint32_t len)
 		pthread_attr_destroy(&a);
 		return;
 	}
+	case T_UDPOPEN:
+		udp_open(sid, p, len);
+		return;
+	case T_UDP: {
+		pthread_mutex_lock(&tlock);
+		struct uflow *u = ufind_locked(sid);
+		int fd = u ? u->fd : -1;
+		if (u) u->last = now_ms();
+		pthread_mutex_unlock(&tlock);
+		if (fd < 0) { send_frame(T_RESET, sid, NULL, 0); return; }
+		if (send(fd, p, len, MSG_DONTWAIT) < 0) {}
+		return;
+	}
 	case T_CONNECT: {
 		if (len < 8 || (p[0] != 4 && p[0] != 6) || (p[0] == 6 && len < 20)) { send_frame(T_OPENED, sid, &(int32_t){ EINVAL }, 4); return; }
 		struct opener *o = calloc(1, sizeof(*o));
@@ -448,6 +563,7 @@ static void handle(int type, uint16_t sid, const unsigned char *p, uint32_t len)
 		st_put(s);
 		return;
 	case T_RESET:
+		if (udp_close(sid)) return;
 		if ((s = st_get(sid))) { st_kill(s); st_put(s); }
 		return;
 	default:
@@ -575,7 +691,7 @@ static void session(const char *node)
 	linked = 0;
 	wmax = 256 * 1024;
 	last_rx = last_tx = now_ms();
-	uint32_t h[3] = { 1, WINDOW, HELLO_DNS };
+	uint32_t h[3] = { 1, WINDOW, HELLO_DNS | HELLO_UDP };
 	send_frame(T_HELLO, 0, h, 12);
 
 	unsigned char *rb = malloc(READ_MAX), *acc = malloc(HDR + WINDOW + READ_MAX);
@@ -619,6 +735,9 @@ static void session(const char *node)
 	for (int i = 0; i < MAXS; i++) if (st[i].used && !st[i].gone) ids[k++] = st[i].sid;
 	pthread_mutex_unlock(&tlock);
 	for (int i = 0; i < k; i++) { struct stream *s = st_get((uint16_t)ids[i]); if (s) { st_kill(s); st_put(s); } }
+	pthread_mutex_lock(&tlock);
+	for (int i = 0; i < MAXU; i++) if (uf[i].used && !uf[i].gone) { uf[i].gone = 1; shutdown(uf[i].fd, SHUT_RDWR); }
+	pthread_mutex_unlock(&tlock);
 	free(rb);
 	free(acc);
 	ioctl(ufd, USBDEVFS_RELEASEINTERFACE, &itf);

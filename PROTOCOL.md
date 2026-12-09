@@ -32,6 +32,8 @@ frame with a 1-byte payload (9 bytes).
 | 5 | DATA | bytes of stream `sid` |
 | 11 | DNSQ | glasses -> phone: raw DNS query; `sid` is a tag |
 | 12 | DNSA | phone -> glasses: raw DNS answer for tag `sid` (none on failure) |
+| 13 | UDPOPEN | glasses -> phone: like CONNECT, for a UDP flow; answered by OPENED |
+| 14 | UDP | one datagram of flow `sid`, either direction; RESET closes a flow |
 | 6 | CLOSE | none: the sender will send no more DATA on `sid` (its socket hit EOF) |
 | 7 | CREDIT | u32 n: the receiver has written n more bytes of `sid` to its socket |
 | 8 | RESET | none: abort `sid` in both directions (connect failed, error) |
@@ -86,3 +88,13 @@ HELLO may carry a third u32 of feature bits; bit 0 = the sender answers DNSQ (th
 rooted phone's daemon does, with Android's resolver). xbulkd then creates
 /tmp/xbulk.dns and relays UDP 127.0.0.1:1053 as DNSQ/DNSA; libxtun points sockets
 that connect to port 53 there while the file exists.
+
+## UDP
+
+HELLO feature bit 1 = the sender relays UDP flows. xbulkd then creates /tmp/xbulk.udp.
+libxtun asks for a flow on 127.0.0.1:1081 with request version 3 (same 20 bytes); the
+answer is 255 (no) or 3 bytes: status, relay port (big endian). The app's datagrams to
+that destination go to 127.0.0.1:<relay port>; xbulkd sends them as UDP frames, the
+phone sends them from a socket connected to the destination and returns the replies.
+A flow is keyed by the app socket's local port and the destination, and is closed after
+2 minutes without traffic on the glasses (3 on the phone).
