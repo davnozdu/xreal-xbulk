@@ -423,9 +423,18 @@ static uint16_t next_sid = 0x8001;
 static void *ctl_thread(void *arg)
 {
 	(void)arg;
-	while (!dead) {
+	/* the listener lives as long as the daemon: XREAL Stream sees that the daemon is
+	 * installed (and leaves USB to it) even while no glasses are linked */
+	for (;;) {
 		int c = accept4(ctl_fd, NULL, NULL, SOCK_CLOEXEC);
-		if (c < 0) { if (dead) break; continue; }
+		if (c < 0) { usleep(100000); continue; }
+		if (!linked || dead) {
+			/* RST, not FIN: XREAL Stream tells "daemon here, no tunnel" from a launcher refusal */
+			struct linger lg = { 1, 0 };
+			setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+			close(c);
+			continue;
+		}
 		uint16_t sid = next_sid;
 		next_sid = next_sid >= 0xffff ? 0x8001 : next_sid + 1;
 		struct stream *s = st_new(sid, c);
@@ -532,7 +541,7 @@ static void session(const char *node)
 
 	unsigned char *rb = malloc(READ_MAX), *acc = malloc(HDR + WINDOW + READ_MAX);
 	size_t have = 0;
-	pthread_t pt = 0, ct = 0;
+	pthread_t pt = 0;
 	int64_t hello_by = now_ms() + 1500;
 	while (rb && acc && !dead) {
 		int n = bulk(ep_in, rb, READ_MAX, 1000);
@@ -558,14 +567,6 @@ static void session(const char *node)
 			off += HDR + len;
 			if (!was && linked) {
 				logm("linked (%s), glasses window %u KB", node, peer_window / 1024);
-				ctl_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-				int one = 1;
-				setsockopt(ctl_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-				struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(CTL_PORT),
-							 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-				if (bind(ctl_fd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(ctl_fd, 8) == 0)
-					pthread_create(&ct, NULL, ctl_thread, NULL);
-				else { close(ctl_fd); ctl_fd = -1; }
 				pthread_create(&pt, NULL, ping_thread, NULL);
 			}
 		}
@@ -573,8 +574,6 @@ static void session(const char *node)
 	}
 	dead = 1;
 	linked = 0;
-	if (ctl_fd >= 0) { shutdown(ctl_fd, SHUT_RDWR); close(ctl_fd); ctl_fd = -1; }
-	if (ct) pthread_join(ct, NULL);
 	if (pt) pthread_join(pt, NULL);
 	pthread_mutex_lock(&tlock);
 	int ids[MAXS], k = 0;
@@ -594,6 +593,16 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-v")) verbose = 1;
 	signal(SIGPIPE, SIG_IGN);
 	logm("started");
+	ctl_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int one = 1;
+	setsockopt(ctl_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(CTL_PORT),
+				 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	pthread_t ct;
+	if (bind(ctl_fd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(ctl_fd, 8) == 0)
+		pthread_create(&ct, NULL, ctl_thread, NULL);
+	else
+		logm("listen 127.0.0.1:%d: %s", CTL_PORT, strerror(errno));
 	char node[64];
 	for (;;) {
 		if (find_glasses(node, sizeof(node)) == 0) session(node);
