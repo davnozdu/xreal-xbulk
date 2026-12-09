@@ -60,4 +60,5 @@ n=0; while [ "$(udc_state)" != configured ] && [ $n -lt $WAIT ]; do sleep 1; n=$
 [ "$(udc_state)" = configured ] || rollback "host did not configure in ${WAIT}s"
 echo "up: $(udc_state) $(cat /sys/class/udc/*/current_speed)"
 echo "$*" > /tmp/xbulk.args
+rm -f "$B/disable"   # the runtime path works: let the boot hook try again next boot
 [ -n "$XBULK_NOWATCH" ] || { setsid "$B/xbulk-watch.sh" </dev/null >/dev/null 2>&1 & }

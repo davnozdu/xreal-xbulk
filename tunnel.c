@@ -12,7 +12,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 
-enum { T_HELLO = 1, T_OPEN = 2, T_DATA = 5, T_CLOSE = 6, T_CREDIT = 7, T_RESET = 8, T_PAD = 9, T_PING = 10 };
+enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE = 6, T_CREDIT = 7, T_RESET = 8, T_PAD = 9, T_PING = 10 };
 #define HDR 8
 #define PROTO_VERSION 1
 #define WINDOW (1024 * 1024)          /* what we accept per stream */
@@ -25,6 +25,8 @@ enum { T_HELLO = 1, T_OPEN = 2, T_DATA = 5, T_CLOSE = 6, T_CREDIT = 7, T_RESET =
 #define TAG_EVFD 1
 #define TAG_EP0 2
 #define TAG_LISTEN 3
+#define TAG_REDIR 4
+#define REDIR_HDR 20           /* libxtun request: u8 ver, u8 family, u16 port (BE), u8 addr[16] */
 #define TAG_STREAM 16
 
 struct stream {
@@ -35,13 +37,18 @@ struct stream {
 	uint32_t credit;         /* DATA bytes we may still send */
 	uint32_t ack;            /* written to the socket, not yet CREDITed */
 	int eof_sent;            /* our socket hit EOF, CLOSE sent */
+	int wait_hdr;            /* redirect: still reading the libxtun request */
+	int wait_open;           /* redirect: CONNECT sent, waiting for OPENED */
+	size_t hdr_len;
+	unsigned char hdr[REDIR_HDR];
 	int peer_closed;         /* CLOSE received: shut the socket's write side when q drains */
 	int wr_shut;
 	uint32_t ev;             /* current epoll mask */
 };
 
 static struct stream st[MAXS];
-static int epfd, evfd, t_ep0, t_out, t_in, lfd = -1;
+static int epfd, evfd, t_ep0, t_out, t_in, lfd = -1, rfd = -1;
+static int redir_port = 1081;    /* -I: internet redirect port for libxtun (0 = off) */
 static aio_context_t actx;
 static int usb_on, linked, tx_full;
 static uint32_t peer_window = 256 * 1024;
@@ -160,6 +167,8 @@ static void st_update(struct stream *s)
 {
 	uint32_t m = 0;
 	if (s->connecting) m = EPOLLOUT;
+	else if (s->wait_hdr) m = EPOLLIN;
+	else if (s->wait_open) m = 0;
 	else {
 		if (linked && !s->eof_sent && s->credit > 0 && !tx_full && !ctrlq_len) m |= EPOLLIN;
 		if (s->qlen > s->qoff) m |= EPOLLOUT;
@@ -294,6 +303,33 @@ static void st_event(struct stream *s, uint32_t ev)
 		if (s->used) st_update(s);
 		return;
 	}
+	if (s->wait_hdr) {
+		if (ev & (EPOLLERR | EPOLLHUP)) { st_free(s); return; }
+		ssize_t r = read(s->fd, s->hdr + s->hdr_len, REDIR_HDR - s->hdr_len);
+		if (r <= 0) { if (r == 0 || (errno != EAGAIN && errno != EINTR)) st_free(s); return; }
+		s->hdr_len += (size_t)r;
+		if (s->hdr_len < REDIR_HDR) return;
+		int fam = s->hdr[1];
+		if (s->hdr[0] != 1 || (fam != 4 && fam != 6)) { st_free(s); return; }
+		unsigned char pay[20];
+		pay[0] = (unsigned char)fam; pay[1] = 0;
+		memcpy(pay + 2, s->hdr + 2, 2);            /* port, network order */
+		memcpy(pay + 4, s->hdr + 4, fam == 4 ? 4 : 16);
+		s->wait_hdr = 0;
+		s->wait_open = 1;
+		tx_frame(T_CONNECT, s->sid, pay, fam == 4 ? 8 : 20);
+		if (verbose) {
+			char a[64] = "?";
+			inet_ntop(fam == 4 ? AF_INET : AF_INET6, s->hdr + 4, a, sizeof(a));
+			logm("stream %04x: internet %s port %u", s->sid, a, (unsigned)(s->hdr[2] << 8 | s->hdr[3]));
+		}
+		st_update(s);
+		return;
+	}
+	if (s->wait_open) {
+		if (ev & (EPOLLERR | EPOLLHUP)) st_reset(s, 1);
+		return;
+	}
 	if (ev & EPOLLERR) { st_reset(s, 1); return; }
 	if (ev & EPOLLIN) st_read(s);
 	if (s->used && (ev & EPOLLOUT)) st_write(s);
@@ -410,6 +446,19 @@ static void handle_frame(const char *f)
 		t_out_bytes += len;
 		if (s) frame_data(s, pay, len);
 		else tx_frame(T_RESET, sid, NULL, 0);
+		break;
+	case T_OPENED:
+		if (s && s->wait_open) {
+			int32_t err = len >= 4 ? (int32_t)rd32(pay) : 111;
+			unsigned char st = err == 0 ? 0 : (unsigned char)(err > 0 && err < 255 ? err : 111);
+			if (write(s->fd, &st, 1) != 1 || err != 0) {
+				if (err == 0) st_reset(s, 1);
+				else st_free(s);       /* the phone has nothing for this sid */
+				break;
+			}
+			s->wait_open = 0;
+			st_update(s);
+		}
 		break;
 	case T_CLOSE:
 		if (s) { s->peer_closed = 1; st_maybe_done(s); if (s->used) st_update(s); }
@@ -555,6 +604,35 @@ static void do_accept(void)
 	st_update(s);
 }
 
+/* libxtun (LD_PRELOAD in apps) hands over internet connections here; the first byte we
+ * write back is the result: 0 connected, errno from the phone, 255 = no tunnel (go direct). */
+static void do_accept_redir(void)
+{
+	int fd = accept4(rfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+	if (fd < 0) return;
+	if (!linked) {
+		unsigned char no = 255;
+		if (write(fd, &no, 1) < 0) {}
+		close(fd);
+		return;
+	}
+	uint16_t sid = 0;
+	for (int k = 0; k < 0x7fff && !sid; k++) {
+		uint16_t c = next_sid;
+		next_sid = next_sid >= 0x7fff ? 1 : next_sid + 1;
+		if (!st_find(c)) sid = c;
+	}
+	struct stream *s = sid ? st_new(fd, sid) : NULL;
+	if (!s) {
+		unsigned char no = 255;
+		if (write(fd, &no, 1) < 0) {}
+		close(fd);
+		return;
+	}
+	s->wait_hdr = 1;
+	st_update(s);
+}
+
 static void on_term(int sig) { (void)sig; unlink(APP_FLAG); _exit(0); }
 
 static int tunnel_run(int ep0, int ep1, int ep2)
@@ -581,10 +659,22 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 		logm("listen 127.0.0.1:%d: %s", listen_port, strerror(errno));
 		return 1;
 	}
+	if (redir_port) {
+		rfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		setsockopt(rfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		struct sockaddr_in r = { .sin_family = AF_INET, .sin_port = htons((uint16_t)redir_port),
+					 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		if (bind(rfd, (struct sockaddr *)&r, sizeof(r)) < 0 || listen(rfd, 64) < 0) {
+			logm("listen 127.0.0.1:%d: %s (internet redirect off)", redir_port, strerror(errno));
+			close(rfd);
+			rfd = -1;
+		}
+	}
 	struct epoll_event e = { .events = EPOLLIN };
 	e.data.u32 = TAG_EVFD;   epoll_ctl(epfd, EPOLL_CTL_ADD, evfd, &e);
 	e.data.u32 = TAG_EP0;    epoll_ctl(epfd, EPOLL_CTL_ADD, ep0, &e);
 	e.data.u32 = TAG_LISTEN; epoll_ctl(epfd, EPOLL_CTL_ADD, lfd, &e);
+	if (rfd >= 0) { e.data.u32 = TAG_REDIR; epoll_ctl(epfd, EPOLL_CTL_ADD, rfd, &e); }
 	logm("tunnel: 127.0.0.1:%d -> host :%d, host may open :%d%s", listen_port, remote_port, allow[0],
 	     nallow > 1 ? " (+more)" : "");
 
@@ -598,6 +688,7 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 			if (tag == TAG_EVFD) aio_events();
 			else if (tag == TAG_EP0) ep0_events();
 			else if (tag == TAG_LISTEN) do_accept();
+			else if (tag == TAG_REDIR) do_accept_redir();
 			else if (tag >= TAG_STREAM && tag < TAG_STREAM + MAXS && st[tag - TAG_STREAM].used)
 				st_event(&st[tag - TAG_STREAM], evs[k].events);
 		}
