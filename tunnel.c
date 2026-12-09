@@ -937,6 +937,9 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 			stat_at = t + 1000;
 			for (int i = 0; i < MAXU; i++)
 				if (uf[i].used && t - uf[i].last > UDP_IDLE_MS) ufree(&uf[i], 1);
+			/* DHCP of the phone's tethering, iptv.sh etc. rewrite resolv.conf: put our
+			 * line back in front within a second (a read; writes only on a change) */
+			if (dfd >= 0) resolv_mark(1);
 			if (t_out_bytes != po || t_in_bytes != pi)
 				logm("data: to glasses %.1f MB/s, to host %.1f MB/s",
 				     (t_out_bytes - po) / 1048576.0, (t_in_bytes - pi) / 1048576.0);
