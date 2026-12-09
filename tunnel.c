@@ -27,6 +27,7 @@ enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE
 #define DNS_PORT 53                 /* 127.0.0.1:53, first nameserver in /etc/resolv.conf */
 #define RESOLV "/etc/resolv.conf"
 #define RESOLV_LINE "nameserver 127.0.0.1 # xbulk\n"
+#define RESOLV_FAST "options timeout:1 attempts:1 # xbulk\n"
 #define HELLO_DNS 1u                 /* HELLO feature bit: the phone answers T_DNSQ */
 #define HELLO_UDP 2u                 /* HELLO feature bit: the phone relays UDP flows */
 #define HELLO_INET 4u                /* HELLO feature bit: the phone relays internet for the whole system */
@@ -1128,7 +1129,11 @@ static void do_accept_redir(int socks)
  * glibc calls connect() inside the resolver, out of libxtun's reach, so DNS needs this. */
 static void resolv_mark(int on)
 {
-	char old[8192], neu[8192 + sizeof(RESOLV_LINE)];
+	/* With a DNS-capable session our line goes first. Without one, the USB network's own
+	 * nameservers stay, but the resolver is told to give up after a second: a dead DHCP
+	 * server (the phone's tether DNS with tethering off) otherwise stalls every lookup
+	 * for its full timeout - 30 s with busybox's resolver. */
+	char old[8192], neu[8192 + 128];
 	int fd = open(RESOLV, O_RDONLY | O_CLOEXEC);
 	ssize_t n = fd >= 0 ? read(fd, old, sizeof(old) - 1) : 0;
 	if (fd >= 0) close(fd);
@@ -1142,6 +1147,7 @@ static void resolv_mark(int on)
 		if (!memmem(line, l, "# xbulk", 7)) { memcpy(neu + len, line, l); len += l; }
 		line += l;
 	}
+	if (!on) { memcpy(neu + len, RESOLV_FAST, sizeof(RESOLV_FAST) - 1); len += sizeof(RESOLV_FAST) - 1; }
 	if (len == (size_t)n && !memcmp(neu, old, len)) return;
 	fd = open(RESOLV ".xbulk", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 	if (fd < 0) return;
