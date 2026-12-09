@@ -25,3 +25,17 @@ The `top` figures of round 1 overstated xbulk CPU (top itself and phase overlap)
 
 Round trip, 64 B message, `xbulkd -e`, pyusb on macOS, 2000 samples:
 min 103 us, median 131 us, p99 336 us. ICMP ping over NCM: avg 1.16 ms, max 8.9 ms.
+
+## Round 3: tunnel end to end (2026-12-09, Mac host running xbulk-host.py + python http.server)
+
+`wget` on the glasses, 2 x 200 MB to /dev/null, CPU over 8 s (idle 5%):
+
+| Path | Throughput | CPU busy | IRQ/s |
+|---|---|---|---|
+| tunnel: 127.0.0.1:8765 -> xbulk -> Mac | 36.2 MB/s | 26% | 296 |
+| NCM: Mac 169.254.2.10:8767 | 28.6 MB/s | 44% | 3261 |
+
+Tunnel CPU includes wget's own loopback TCP. Phone -> glasses stream (ssh to the
+glasses' port 22 through the tunnel) works. Killing the host side ends the
+session after 3 s (`/tmp/xbulk.app` removed); a new HELLO starts a new session.
+Note: the stock firmware leaves `lo` down; xbulk-up.sh raises it.
