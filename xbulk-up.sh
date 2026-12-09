@@ -37,12 +37,17 @@ UDC=$(cat $G/UDC)
 [ -n "$UDC" ] || { echo "gadget not bound, abort"; exit 1; }
 [ -e $L ] && { echo "already up"; exit 0; }
 
+# the tunnel uses 127.0.0.1; the stock firmware leaves lo down (only debug scripts raise it)
+/sbin/ifconfig lo 127.0.0.1 up 2>/dev/null
+
 mkdir -p $F || { echo "mkdir function failed"; exit 1; }
 mkdir -p $M
 grep -q " $M " /proc/mounts || mount -t functionfs xbulk $M || rollback "mount functionfs"
 "$B/xbulkd" -m $M "$@" >> $LOG 2>&1 &
 n=0; while [ ! -e $M/ep1 ] && [ $n -lt 30 ]; do sleep 0.1; n=$((n+1)); done
 [ -e $M/ep1 ] || rollback "xbulkd did not write descriptors"
+sleep 0.3
+pidof xbulkd >/dev/null || rollback "xbulkd exited"
 
 ln -s $F $L || rollback "link"
 rebind "$UDC" || rollback "bind failed (endpoints?)"
