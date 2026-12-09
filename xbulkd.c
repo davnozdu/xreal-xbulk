@@ -20,8 +20,8 @@
  *   xbulkd -m /dev/usb-ffs/xbulk [-s /tmp/xbulk.sock] [-b]
  *     -b  bench: discard OUT, feed IN with zeros, print MB/s every second
  *     -e  echo: every OUT transfer is written back on IN (latency test)
- *     -q N  requests queued per direction (1..32, default 8)
- *     -z KB bytes per request (default 64)
+ *     -q N  requests queued per direction (1..32, default 4)
+ *     -z KB bytes per request (default 256)
  *
  * Build: aarch64-linux-gnu-gcc -O2 -static -pthread -o xbulkd xbulkd.c
  */
@@ -54,8 +54,8 @@
 #define LE32(x) ((__le32)(x))
 
 #define MAXREQ 32
-static int NREQ = 8;               /* -q: requests queued per direction */
-static size_t BUFSZ = 64 * 1024;   /* -z KB: bytes per request */
+static int NREQ = 4;               /* -q: requests queued per direction */
+static size_t BUFSZ = 256 * 1024;  /* -z KB: bytes per request (one IRQ each) */
 static int echo;                   /* -e: send every OUT transfer straight back on IN */
 static int ep_in_fd = -1;
 
