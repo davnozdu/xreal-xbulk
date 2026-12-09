@@ -12,7 +12,8 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 
-enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE = 6, T_CREDIT = 7, T_RESET = 8, T_PAD = 9, T_PING = 10 };
+enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE = 6, T_CREDIT = 7, T_RESET = 8, T_PAD = 9, T_PING = 10,
+       T_DNSQ = 11, T_DNSA = 12 };
 #define HDR 8
 #define PROTO_VERSION 1
 #define WINDOW (1024 * 1024)          /* what we accept per stream */
@@ -22,10 +23,14 @@ enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE
 #define CTRL_MAX (64 * 1024)
 #define PADRES 16                      /* room kept for a PAD frame */
 #define APP_FLAG "/tmp/xbulk.app"
+#define DNS_FLAG "/tmp/xbulk.dns"   /* libxtun sends DNS queries to us while this exists */
+#define DNS_PORT 1053
+#define HELLO_DNS 1u                 /* HELLO feature bit: the phone answers T_DNSQ */
 #define TAG_EVFD 1
 #define TAG_EP0 2
 #define TAG_LISTEN 3
 #define TAG_REDIR 4
+#define TAG_DNS 5
 #define REDIR_HDR 20           /* libxtun request: u8 ver, u8 family, u16 port (BE), u8 addr[16] */
 #define TAG_STREAM 16
 
@@ -48,7 +53,12 @@ struct stream {
 };
 
 static struct stream st[MAXS];
-static int epfd, evfd, t_ep0, t_out, t_in, lfd = -1, rfd = -1;
+static int epfd, evfd, t_ep0, t_out, t_in, lfd = -1, rfd = -1, dfd = -1;
+static int peer_dns;
+/* DNS queries waiting for the phone: tag (frame sid) -> who asked */
+#define DNS_PEND 64
+static struct { uint16_t tag; int used; struct sockaddr_storage from; socklen_t fromlen; } dpend[DNS_PEND];
+static uint16_t dns_tag;
 static int redir_port = 1081;    /* -I: internet redirect port for libxtun (0 = off) */
 static aio_context_t actx;
 static int usb_on, linked, tx_full;
@@ -415,6 +425,8 @@ static void session_end(const char *why)
 	if (!linked) return;
 	logm("app session ended: %s", why);
 	linked = 0;
+	peer_dns = 0;
+	unlink(DNS_FLAG);
 	session_reset_streams();
 	unlink(APP_FLAG);
 	update_all();
@@ -441,7 +453,10 @@ static void handle_frame(const char *f)
 		tx_frame(T_HELLO, 0, h, sizeof(h));
 		int fd = open(APP_FLAG, O_CREAT | O_WRONLY | O_TRUNC, 0644);
 		if (fd >= 0) close(fd);
-		logm("app session up, peer window %u KB", peer_window / 1024);
+		peer_dns = len >= 12 && (rd32(pay + 8) & HELLO_DNS) && dfd >= 0;
+		memset(dpend, 0, sizeof(dpend));
+		if (peer_dns && (fd = open(DNS_FLAG, O_CREAT | O_WRONLY | O_TRUNC, 0644)) >= 0) close(fd);
+		logm("app session up, peer window %u KB%s", peer_window / 1024, peer_dns ? ", DNS via the phone" : "");
 		return;
 	}
 	if (!linked) return;
@@ -455,6 +470,14 @@ static void handle_frame(const char *f)
 		if (s) frame_data(s, pay, len);
 		else tx_frame(T_RESET, sid, NULL, 0);
 		break;
+	case T_DNSA: {
+		int k = sid % DNS_PEND;
+		if (dpend[k].used && dpend[k].tag == sid) {
+			dpend[k].used = 0;
+			if (len && sendto(dfd, pay, len, MSG_DONTWAIT, (struct sockaddr *)&dpend[k].from, dpend[k].fromlen) < 0) {}
+		}
+		break;
+	}
 	case T_OPENED:
 		if (s && s->wait_open && s->async) {
 			int32_t err = len >= 4 ? (int32_t)rd32(pay) : 111;
@@ -651,7 +674,28 @@ static void do_accept_redir(void)
 	st_update(s);
 }
 
-static void on_term(int sig) { (void)sig; unlink(APP_FLAG); _exit(0); }
+/* a resolver on the glasses asked (libxtun pointed it here): pass it to the phone */
+static void do_dns(void)
+{
+	unsigned char q[4096];
+	for (;;) {
+		struct sockaddr_storage from;
+		socklen_t fl = sizeof(from);
+		ssize_t n = recvfrom(dfd, q, sizeof(q), MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
+		if (n < 0) return;
+		if (!linked || !peer_dns || n < 12) continue;   /* the resolver retries / moves on */
+		dns_tag = dns_tag == 0xffff ? 1 : dns_tag + 1;
+		int k = dns_tag % DNS_PEND;
+		dpend[k].tag = dns_tag;
+		dpend[k].used = 1;
+		dpend[k].from = from;
+		dpend[k].fromlen = fl;
+		tx_frame(T_DNSQ, dns_tag, q, (uint32_t)n);
+		update_all();
+	}
+}
+
+static void on_term(int sig) { (void)sig; unlink(APP_FLAG); unlink(DNS_FLAG); _exit(0); }
 
 static int tunnel_run(int ep0, int ep1, int ep2)
 {
@@ -662,6 +706,7 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 	carry = malloc(HDR + MAXPAY);
 	if (!carry || io_setup_(2 * (unsigned)NREQ, &actx) < 0) { logm("io_setup: %s", strerror(errno)); return 1; }
 	unlink(APP_FLAG);
+	unlink(DNS_FLAG);
 	signal(SIGTERM, on_term);
 	signal(SIGINT, on_term);
 	fcntl(ep0, F_SETFL, fcntl(ep0, F_GETFL) | O_NONBLOCK);
@@ -688,11 +733,22 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 			rfd = -1;
 		}
 	}
+	if (redir_port) {
+		dfd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		struct sockaddr_in d = { .sin_family = AF_INET, .sin_port = htons(DNS_PORT),
+					 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		if (dfd >= 0 && bind(dfd, (struct sockaddr *)&d, sizeof(d)) < 0) {
+			logm("bind udp 127.0.0.1:%d: %s (DNS via the phone off)", DNS_PORT, strerror(errno));
+			close(dfd);
+			dfd = -1;
+		}
+	}
 	struct epoll_event e = { .events = EPOLLIN };
 	e.data.u32 = TAG_EVFD;   epoll_ctl(epfd, EPOLL_CTL_ADD, evfd, &e);
 	e.data.u32 = TAG_EP0;    epoll_ctl(epfd, EPOLL_CTL_ADD, ep0, &e);
 	e.data.u32 = TAG_LISTEN; epoll_ctl(epfd, EPOLL_CTL_ADD, lfd, &e);
 	if (rfd >= 0) { e.data.u32 = TAG_REDIR; epoll_ctl(epfd, EPOLL_CTL_ADD, rfd, &e); }
+	if (dfd >= 0) { e.data.u32 = TAG_DNS; epoll_ctl(epfd, EPOLL_CTL_ADD, dfd, &e); }
 	logm("tunnel: 127.0.0.1:%d -> host :%d, host may open :%d%s", listen_port, remote_port, allow[0],
 	     nallow > 1 ? " (+more)" : "");
 
@@ -707,6 +763,7 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 			else if (tag == TAG_EP0) ep0_events();
 			else if (tag == TAG_LISTEN) do_accept();
 			else if (tag == TAG_REDIR) do_accept_redir();
+			else if (tag == TAG_DNS) do_dns();
 			else if (tag >= TAG_STREAM && tag < TAG_STREAM + MAXS && st[tag - TAG_STREAM].used)
 				st_event(&st[tag - TAG_STREAM], evs[k].events);
 		}

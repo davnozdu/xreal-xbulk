@@ -10,13 +10,16 @@
  *  - 127.0.0.1:18764 here -> the glasses' launcher :8764 (XREAL Stream control);
  *  - re-scans every second, so unplug/replug and glasses reboots just reconnect.
  *
- * Build (NDK): aarch64-linux-android26-clang -O2 -static -o xbulk-phone xbulk-phone.c
+ *  - DNS queries from the glasses (T_DNSQ) -> Android's own resolver (private DNS, VPN).
+ *
+ * Build (NDK): aarch64-linux-android29-clang -O2 -o xbulk-phone xbulk-phone.c -landroid
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <android/multinetwork.h>
 #include <linux/usbdevice_fs.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -34,7 +37,8 @@
 #include <unistd.h>
 
 enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE = 6, T_CREDIT = 7,
-       T_RESET = 8, T_PAD = 9, T_PING = 10 };
+       T_RESET = 8, T_PAD = 9, T_PING = 10, T_DNSQ = 11, T_DNSA = 12 };
+#define HELLO_DNS 1u
 #define HDR 8
 #define WINDOW (1024 * 1024)
 #define READ_MAX (16 * 1024)
@@ -329,6 +333,27 @@ static void *opener(void *arg)
 	return NULL;
 }
 
+/* ---------------- DNS ---------------- */
+struct dnsq { uint16_t tag; uint32_t len; unsigned char q[]; };
+
+static void *dns_thread(void *arg)
+{
+	struct dnsq *d = arg;
+	unsigned char ans[4096];
+	int n = 0, rcode = 0;
+	int fd = android_res_nquery(0 /* default network */, d->q, d->len, 0);
+	if (fd >= 0) {
+		struct pollfd p = { .fd = fd, .events = POLLIN };
+		if (poll(&p, 1, 5000) == 1) n = android_res_nresult(fd, &rcode, ans, sizeof(ans));
+		else android_res_cancel(fd);
+	}
+	if (verbose) logm("dns %04x: %d bytes, rcode %d", d->tag, n, rcode);
+	/* nothing back on failure: the glasses' resolver times out / retries as usual */
+	if (n > 0) send_frame(T_DNSA, d->tag, ans, (uint32_t)n);
+	free(d);
+	return NULL;
+}
+
 static void spawn_opener(struct opener *o)
 {
 	pthread_t t;
@@ -356,6 +381,20 @@ static void handle(int type, uint16_t sid, const unsigned char *p, uint32_t len)
 	if (!linked) return;
 	struct stream *s;
 	switch (type) {
+	case T_DNSQ: {
+		if (len < 12 || len > 4096) return;
+		struct dnsq *d = malloc(sizeof(*d) + len);
+		if (!d) return;
+		d->tag = sid; d->len = len;
+		memcpy(d->q, p, len);
+		pthread_t t;
+		pthread_attr_t a;
+		pthread_attr_init(&a);
+		pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+		if (pthread_create(&t, &a, dns_thread, d) != 0) free(d);
+		pthread_attr_destroy(&a);
+		return;
+	}
 	case T_CONNECT: {
 		if (len < 8 || (p[0] != 4 && p[0] != 6) || (p[0] == 6 && len < 20)) { send_frame(T_OPENED, sid, &(int32_t){ EINVAL }, 4); return; }
 		struct opener *o = calloc(1, sizeof(*o));
@@ -536,8 +575,8 @@ static void session(const char *node)
 	linked = 0;
 	wmax = 256 * 1024;
 	last_rx = last_tx = now_ms();
-	uint32_t h[2] = { 1, WINDOW };
-	send_frame(T_HELLO, 0, h, 8);
+	uint32_t h[3] = { 1, WINDOW, HELLO_DNS };
+	send_frame(T_HELLO, 0, h, 12);
 
 	unsigned char *rb = malloc(READ_MAX), *acc = malloc(HDR + WINDOW + READ_MAX);
 	size_t have = 0;

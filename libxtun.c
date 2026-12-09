@@ -7,7 +7,14 @@
  * answer; on success the app's descriptor is replaced (dup3) by the local stream
  * socket, so the app reads and writes as usual. When the tunnel is not there (no
  * xbulkd, no phone session) the original connect() runs unchanged: the old path.
- * DNS and UDP are never touched.
+ * DNS: a UDP socket connected to port 53 (how glibc's resolver sends its queries) is
+ * connected to xbulkd's 127.0.0.1:1053 instead, and the phone answers with its own
+ * resolver; only while /tmp/xbulk.dns exists (linked, the phone side can resolve).
+ * Other UDP is never touched.
+ *
+ * Loaded into every process through /etc/ld.so.preload while "Internet via Tunnel" is
+ * on (a bind mount from /tmp: a reboot drops it), so nothing here may be slow or
+ * fragile when there is no tunnel: one access() and the original connect().
  *
  * Build: gcc -O2 -shared -fPIC -nostartfiles -o libxtun.so libxtun.c
  * Uses raw syscalls for connect/fcntl so it links against the oldest glibc symbols.
@@ -26,6 +33,9 @@
 #include <unistd.h>
 
 #define REDIR_PORT 1081
+#define DNS_PORT 1053
+#define APP_FLAG "/tmp/xbulk.app"
+#define DNS_FLAG "/tmp/xbulk.dns"
 
 static long sys_connect(int fd, const struct sockaddr *a, socklen_t l)
 {
@@ -85,7 +95,33 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
 		return (int)sys_connect(fd, addr, len);
 	int type = 0;
 	socklen_t tl = sizeof(type);
-	if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_STREAM || local_dest(addr))
+	if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0)
+		return (int)sys_connect(fd, addr, len);
+	if (type == SOCK_DGRAM) {
+		in_port_t port = addr->sa_family == AF_INET ? ((const struct sockaddr_in *)addr)->sin_port
+							    : ((const struct sockaddr_in6 *)addr)->sin6_port;
+		if (port != htons(53) || access(DNS_FLAG, F_OK) != 0)
+			return (int)sys_connect(fd, addr, len);
+		if (addr->sa_family == AF_INET) {
+			uint32_t h = ntohl(((const struct sockaddr_in *)addr)->sin_addr.s_addr);
+			if ((h >> 24) == 127) return (int)sys_connect(fd, addr, len);
+			struct sockaddr_in d = { .sin_family = AF_INET, .sin_port = htons(DNS_PORT),
+						 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+			return (int)sys_connect(fd, (struct sockaddr *)&d, sizeof(d));
+		}
+		static const unsigned char lo6[16] = { [15] = 1 };
+		if (!memcmp(((const struct sockaddr_in6 *)addr)->sin6_addr.s6_addr, lo6, 16))
+			return (int)sys_connect(fd, addr, len);
+		/* an IPv6 socket reaches 127.0.0.1 as ::ffff:127.0.0.1 (unless V6ONLY: then as is) */
+		struct sockaddr_in6 d = { .sin6_family = AF_INET6, .sin6_port = htons(DNS_PORT) };
+		d.sin6_addr.s6_addr[10] = d.sin6_addr.s6_addr[11] = 0xff;
+		d.sin6_addr.s6_addr[12] = 127; d.sin6_addr.s6_addr[15] = 1;
+		int saved = errno;
+		if (sys_connect(fd, (struct sockaddr *)&d, sizeof(d)) == 0) return 0;
+		errno = saved;
+		return (int)sys_connect(fd, addr, len);
+	}
+	if (type != SOCK_STREAM || access(APP_FLAG, F_OK) != 0 || local_dest(addr))
 		return (int)sys_connect(fd, addr, len);
 
 	int saved = errno;

@@ -8,6 +8,8 @@ B=/usrdata/opt/xbulk
 S=/etc/usb_gadget_configfs.sh
 T=/tmp/xbulk-gadget.sh
 grep -q '^usb_tunnel=1' $C 2>/dev/null || exit 0
+# Internet via Tunnel: every process started after this point gets libxtun.so
+grep -q '^internet_tunnel=1' $C 2>/dev/null && [ -x $B/xbulk-preload.sh ] && $B/xbulk-preload.sh on
 [ -e $B/disable ] && exit 0
 [ -x $B/xbulk-pre.sh ] || exit 0
 grep -q 'xbulk-pre.sh' $S && exit 0

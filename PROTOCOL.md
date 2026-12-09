@@ -30,6 +30,8 @@ frame with a 1-byte payload (9 bytes).
 | 3 | CONNECT | u8 family (4/6), u8 0, u16 port (network order), address (4/16 bytes): glasses -> phone, open a TCP connection from the phone to that internet address |
 | 4 | OPENED | i32 errno (0 = connected): phone's answer to CONNECT |
 | 5 | DATA | bytes of stream `sid` |
+| 11 | DNSQ | glasses -> phone: raw DNS query; `sid` is a tag |
+| 12 | DNSA | phone -> glasses: raw DNS answer for tag `sid` (none on failure) |
 | 6 | CLOSE | none: the sender will send no more DATA on `sid` (its socket hit EOF) |
 | 7 | CREDIT | u32 n: the receiver has written n more bytes of `sid` to its socket |
 | 8 | RESET | none: abort `sid` in both directions (connect failed, error) |
@@ -77,3 +79,10 @@ phone cannot connect, xbulkd resets the socket (ECONNRESET).
 On a rooted phone `xbulk-phone` (cast-cancel module) is the USB host side and also
 serves XREAL Stream: glasses OPEN :8765 goes to the phone's 127.0.0.1:8765, and
 127.0.0.1:18764 on the phone is forwarded to the glasses' :8764.
+
+## DNS
+
+HELLO may carry a third u32 of feature bits; bit 0 = the sender answers DNSQ (the
+rooted phone's daemon does, with Android's resolver). xbulkd then creates
+/tmp/xbulk.dns and relays UDP 127.0.0.1:1053 as DNSQ/DNSA; libxtun points sockets
+that connect to port 53 there while the file exists.

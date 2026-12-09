@@ -22,10 +22,10 @@ jobs:
           aarch64-linux-gnu-strip libxtun.so
           aarch64-linux-gnu-objdump -T libxtun.so | tee /dev/stderr | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | tee ver.txt
           [ "$(cat ver.txt)" = GLIBC_2.17 ]
-      - name: Build xbulk-phone (Android arm64, NDK, static)
+      - name: Build xbulk-phone (Android 10+ arm64, NDK)
         run: |
-          CC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
-          $CC -O2 -Wall -Wextra -Werror -static -o xbulk-phone phone/xbulk-phone.c
+          CC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang
+          $CC -O2 -Wall -Wextra -Werror -o xbulk-phone phone/xbulk-phone.c -landroid
           $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip xbulk-phone
           file xbulk-phone
       - uses: actions/upload-artifact@v4
