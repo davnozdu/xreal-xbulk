@@ -1,0 +1,61 @@
+# xbulk tunnel protocol, version 1
+
+TCP connections are carried over the raw bulk channel between the phone app
+(USB host) and `xbulkd` on the glasses (USB device). Several connections share
+the channel; each is a *stream*.
+
+## Framing
+
+Both directions carry a byte stream of frames, little-endian:
+
+    u8  type
+    u8  flags      (0)
+    u16 sid        stream id
+    u32 len        payload length
+    u8  payload[len]
+
+A frame may span USB transfers, and one transfer may carry many frames.
+
+**Transfer end rule.** A bulk transfer whose length is a multiple of 512 does
+not end the reader's request (no zero-length packet is sent). So every sender
+makes each transfer's length *not* a multiple of 512: if it is, append a PAD
+frame with a 1-byte payload (9 bytes).
+
+## Frame types
+
+| type | name | payload |
+|---|---|---|
+| 1 | HELLO | u32 version = 1, u32 window |
+| 2 | OPEN | u16 port: connect the new stream `sid` to 127.0.0.1:port on the peer |
+| 5 | DATA | bytes of stream `sid` |
+| 6 | CLOSE | none: the sender will send no more DATA on `sid` (its socket hit EOF) |
+| 7 | CREDIT | u32 n: the receiver has written n more bytes of `sid` to its socket |
+| 8 | RESET | none: abort `sid` in both directions (connect failed, error) |
+| 9 | PAD | ignored |
+| 10 | PING | none: keepalive, sent every second while linked |
+
+## Session
+
+1. The phone opens the interface (class 0xff, subclass 0x58, protocol 0x01),
+   sends HELLO and drops everything it reads until it receives HELLO.
+2. The glasses answer HELLO, reset every stream of an older session and
+   create `/tmp/xbulk.app` (the launcher keeps a paused tunnel session alive
+   only while it exists).
+3. Either side sends PING every second. 3 s without any frame ends the
+   session: all streams are reset; the glasses remove `/tmp/xbulk.app`.
+
+## Streams
+
+- Stream ids opened by the glasses are 1..0x7fff; by the phone 0x8001..0xffff.
+- The opener may send DATA right after OPEN.
+- Flow control: each side may have at most `window` (the peer's HELLO value)
+  unacknowledged DATA bytes per stream. The receiver returns CREDIT as it
+  writes to its socket, so one stalled consumer never blocks the channel.
+- A stream ends when both sides sent CLOSE, or on RESET.
+
+## Ports
+
+- Glasses listen on 127.0.0.1:8765 and open streams to the phone's port 8765
+  (the media HTTP server of XREAL Stream).
+- The phone opens streams to the glasses' port 8764 (launcher control). The
+  glasses accept OPEN only for ports in their allowlist (default 8764).

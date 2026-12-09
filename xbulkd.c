@@ -12,18 +12,18 @@
  * on the FunctionFS endpoint files), so the next transfer is already armed when
  * the previous one completes and the host never sees NAKs while we copy.
  *
- * Data path:
- *   host --bulk OUT--> ep1 --> local client (unix socket, raw byte stream)
- *   local client --> ep2 --bulk IN--> host
- * One client at a time (the player). Without a client OUT data is dropped.
+ * Default mode is the tunnel (tunnel.c, PROTOCOL.md): TCP streams between the
+ * phone app and local sockets on the glasses (127.0.0.1:8765 -> phone :8765,
+ * phone -> 127.0.0.1:8764).
  *
- *   xbulkd -m /dev/usb-ffs/xbulk [-s /tmp/xbulk.sock] [-b]
+ *   xbulkd [-m /dev/usb-ffs/xbulk] [-v] [-L 8765] [-R 8765] [-A 8764 ...]
+ *     -L/-R local listen port / port opened on the phone, -A allowed port (repeat)
  *     -b  bench: discard OUT, feed IN with zeros, print MB/s every second
  *     -e  echo: every OUT transfer is written back on IN (latency test)
  *     -q N  requests queued per direction (1..32, default 4)
  *     -z KB bytes per request (default 256)
  *
- * Build: aarch64-linux-gnu-gcc -O2 -static -pthread -o xbulkd xbulkd.c
+ * Build: aarch64-linux-gnu-gcc -O2 -static -pthread -o xbulkd xbulkd.c  (includes tunnel.c)
  */
 #define _GNU_SOURCE
 #include <endian.h>
@@ -60,7 +60,6 @@ static int echo;                   /* -e: send every OUT transfer straight back 
 static int ep_in_fd = -1;
 
 static const char *mnt = "/dev/usb-ffs/xbulk";
-static const char *sock_path = "/tmp/xbulk.sock";
 static int bench;
 
 static volatile int enabled;          /* host configured the function */
@@ -357,33 +356,7 @@ static void *in_thread(void *arg)
 	return NULL;
 }
 
-/* ---- local client socket ---- */
-static void *accept_thread(void *arg)
-{
-	(void)arg;
-	int s = socket(AF_UNIX, SOCK_STREAM, 0);
-	struct sockaddr_un a = { .sun_family = AF_UNIX };
-	strncpy(a.sun_path, sock_path, sizeof(a.sun_path) - 1);
-	unlink(sock_path);
-	if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(s, 1) < 0) {
-		logm("socket %s: %s", sock_path, strerror(errno));
-		return NULL;
-	}
-	chmod(sock_path, 0666);
-	for (;;) {
-		int c = accept(s, NULL, NULL);
-		if (c < 0) continue;
-		int sz = 1 << 20;
-		setsockopt(c, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
-		setsockopt(c, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
-		pthread_mutex_lock(&client_lock);
-		if (client_fd >= 0) close(client_fd);   /* newest client wins */
-		client_fd = c;
-		pthread_mutex_unlock(&client_lock);
-		logm("client connected");
-	}
-	return NULL;
-}
+#include "tunnel.c"
 
 static int open_ep(const char *name, int flags)
 {
@@ -396,17 +369,24 @@ static int open_ep(const char *name, int flags)
 
 int main(int argc, char **argv)
 {
-	int opt;
-	while ((opt = getopt(argc, argv, "m:s:beq:z:")) != -1) {
+	int opt, allow_set = 0;
+	while ((opt = getopt(argc, argv, "m:beq:z:vL:R:A:")) != -1) {
 		switch (opt) {
 		case 'm': mnt = optarg; break;
-		case 's': sock_path = optarg; break;
 		case 'b': bench = 1; break;
 		case 'e': echo = 1; break;
+		case 'v': verbose = 1; break;
+		case 'L': listen_port = atoi(optarg); break;
+		case 'R': remote_port = atoi(optarg); break;
+		case 'A':
+			if (nallow == 1 && allow[0] == 8764 && !allow_set) nallow = 0;
+			allow_set = 1;
+			if (nallow < 8) allow[nallow++] = atoi(optarg);
+			break;
 		case 'q': NREQ = atoi(optarg); if (NREQ < 1) NREQ = 1; if (NREQ > MAXREQ) NREQ = MAXREQ; break;
 		case 'z': BUFSZ = (size_t)atoi(optarg) * 1024; if (BUFSZ < 512) BUFSZ = 512; break;
 		default:
-			fprintf(stderr, "usage: %s [-m ffs_mount] [-s socket] [-b]\n", argv[0]);
+			fprintf(stderr, "usage: %s [-m ffs_mount] [-b|-e] [-q n] [-z KB] [-v] [-L port] [-R port] [-A port]\n", argv[0]);
 			return 2;
 		}
 	}
@@ -423,12 +403,13 @@ int main(int argc, char **argv)
 	int ep2 = open_ep("ep2", O_RDWR);
 	if (ep1 < 0 || ep2 < 0) return 1;
 
+	if (!bench && !echo) return tunnel_run(ep0, ep1, ep2);
+
 	pthread_t t;
 	pthread_create(&t, NULL, ep0_thread, (void *)(intptr_t)ep0);
 	pthread_create(&t, NULL, out_thread, (void *)(intptr_t)ep1);
 	ep_in_fd = ep2;
 	if (!echo) pthread_create(&t, NULL, in_thread, (void *)(intptr_t)ep2);
-	if (!bench && !echo) pthread_create(&t, NULL, accept_thread, NULL);
 
 	uint64_t po = 0, pi = 0;
 	for (;;) {

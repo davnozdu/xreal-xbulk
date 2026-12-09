@@ -1,0 +1,618 @@
+/*
+ * tunnel.c - xbulkd tunnel mode: TCP streams over the bulk channel.
+ * Protocol: PROTOCOL.md. Included by xbulkd.c (shares NREQ, BUFSZ, logm, AIO).
+ *
+ * One thread, one epoll loop. USB I/O is native AIO whose completions signal an
+ * eventfd (IOCB_FLAG_RESFD), sockets are non-blocking, so nothing ever blocks:
+ * a slow consumer only stops its own stream (per-stream credit window).
+ */
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+
+enum { T_HELLO = 1, T_OPEN = 2, T_DATA = 5, T_CLOSE = 6, T_CREDIT = 7, T_RESET = 8, T_PAD = 9, T_PING = 10 };
+#define HDR 8
+#define PROTO_VERSION 1
+#define WINDOW (1024 * 1024)          /* what we accept per stream */
+#define MAXPAY WINDOW                  /* largest frame payload we accept */
+#define CREDIT_STEP (128 * 1024)
+#define MAXS 64
+#define CTRL_MAX (64 * 1024)
+#define PADRES 16                      /* room kept for a PAD frame */
+#define APP_FLAG "/tmp/xbulk.app"
+#define TAG_EVFD 1
+#define TAG_EP0 2
+#define TAG_LISTEN 3
+#define TAG_STREAM 16
+
+struct stream {
+	int used, fd, connecting, port;
+	uint16_t sid;
+	char *q;                 /* peer DATA not yet written to the socket */
+	size_t qoff, qlen;
+	uint32_t credit;         /* DATA bytes we may still send */
+	uint32_t ack;            /* written to the socket, not yet CREDITed */
+	int eof_sent;            /* our socket hit EOF, CLOSE sent */
+	int peer_closed;         /* CLOSE received: shut the socket's write side when q drains */
+	int wr_shut;
+	uint32_t ev;             /* current epoll mask */
+};
+
+static struct stream st[MAXS];
+static int epfd, evfd, t_ep0, t_out, t_in, lfd = -1;
+static aio_context_t actx;
+static int usb_on, linked, tx_full;
+static uint32_t peer_window = 256 * 1024;
+static uint16_t next_sid = 1;
+static int64_t last_rx, last_tx;
+static int listen_port = 8765, remote_port = 8765;
+static int allow[8] = { 8764 }, nallow = 1;
+static int verbose;
+
+static char *inb[MAXREQ], *outb[MAXREQ];
+static size_t inlen[MAXREQ];
+static int inbusy[MAXREQ], outbusy[MAXREQ];
+static int fill = -1;
+static char ctrlq[CTRL_MAX];
+static size_t ctrlq_len;
+static char *carry;
+static size_t carry_len;
+static struct iocb icb_in[MAXREQ], icb_out[MAXREQ];
+static uint64_t t_out_bytes, t_in_bytes;
+
+static int64_t now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static uint32_t rd32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint16_t rd16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static void put_hdr(char *p, int type, uint16_t sid, uint32_t len)
+{
+	p[0] = (char)type; p[1] = 0;
+	memcpy(p + 2, &sid, 2);
+	memcpy(p + 4, &len, 4);
+}
+
+static void update_all(void);
+static void session_end(const char *why);
+
+/* ---- IN (glasses -> host) ---- */
+static void tx_submit(void)
+{
+	if (fill < 0 || inlen[fill] == 0) return;
+	int i = fill;
+	if (inlen[i] % 512 == 0) {
+		put_hdr(inb[i] + inlen[i], T_PAD, 0, 1);
+		inb[i][inlen[i] + HDR] = 0;
+		inlen[i] += HDR + 1;
+	}
+	struct iocb *p = &icb_in[i];
+	memset(p, 0, sizeof(*p));
+	p->aio_fildes = (uint32_t)t_in;
+	p->aio_lio_opcode = IOCB_CMD_PWRITE;
+	p->aio_buf = (uint64_t)(uintptr_t)inb[i];
+	p->aio_nbytes = inlen[i];
+	p->aio_data = 0x100 | (unsigned)i;
+	p->aio_flags = IOCB_FLAG_RESFD;
+	p->aio_resfd = (uint32_t)evfd;
+	fill = -1;
+	if (io_submit_(actx, 1, &p) != 1) {
+		logm("in submit: %s", strerror(errno));
+		inlen[i] = 0;
+		return;
+	}
+	inbusy[i] = 1;
+	last_tx = now_ms();
+}
+
+/* Pointer to `need` free bytes at the end of the slot being filled, or NULL. */
+static char *tx_room(size_t need)
+{
+	if (fill >= 0 && inlen[fill] + need + PADRES > BUFSZ) tx_submit();
+	if (fill < 0) {
+		for (int i = 0; i < NREQ; i++)
+			if (!inbusy[i]) { fill = i; inlen[i] = 0; break; }
+	}
+	if (fill < 0) {
+		if (!tx_full) { tx_full = 1; update_all(); }
+		return NULL;
+	}
+	return inb[fill] + inlen[fill];
+}
+
+static void tx_frame(int type, uint16_t sid, const void *pay, uint32_t len)
+{
+	char *p = NULL;
+	if (!ctrlq_len) p = tx_room(HDR + len);
+	if (!p) {
+		if (ctrlq_len + HDR + len > CTRL_MAX) { session_end("control queue overflow"); return; }
+		p = ctrlq + ctrlq_len;
+		ctrlq_len += HDR + len;
+	} else {
+		inlen[fill] += HDR + len;
+	}
+	put_hdr(p, type, sid, len);
+	if (len) memcpy(p + HDR, pay, len);
+}
+
+static void ctrl_drain(void)
+{
+	size_t off = 0;
+	while (off < ctrlq_len) {
+		size_t sz = HDR + rd32(ctrlq + off + 4);
+		char *p = tx_room(sz);
+		if (!p) break;
+		memcpy(p, ctrlq + off, sz);
+		inlen[fill] += sz;
+		off += sz;
+	}
+	memmove(ctrlq, ctrlq + off, ctrlq_len - off);
+	ctrlq_len -= off;
+}
+
+/* ---- streams ---- */
+static void st_update(struct stream *s)
+{
+	uint32_t m = 0;
+	if (s->connecting) m = EPOLLOUT;
+	else {
+		if (linked && !s->eof_sent && s->credit > 0 && !tx_full && !ctrlq_len) m |= EPOLLIN;
+		if (s->qlen > s->qoff) m |= EPOLLOUT;
+	}
+	if (m != s->ev) {
+		struct epoll_event e = { .events = m, .data.u32 = TAG_STREAM + (uint32_t)(s - st) };
+		epoll_ctl(epfd, EPOLL_CTL_MOD, s->fd, &e);
+		s->ev = m;
+	}
+}
+
+static void update_all(void)
+{
+	for (int i = 0; i < MAXS; i++)
+		if (st[i].used) st_update(&st[i]);
+}
+
+static void st_free(struct stream *s)
+{
+	if (verbose) logm("stream %04x closed", s->sid);
+	close(s->fd);
+	free(s->q);
+	memset(s, 0, sizeof(*s));
+	s->fd = -1;
+}
+
+static void st_reset(struct stream *s, int tell)
+{
+	if (tell) tx_frame(T_RESET, s->sid, NULL, 0);
+	st_free(s);
+}
+
+static struct stream *st_find(uint16_t sid)
+{
+	for (int i = 0; i < MAXS; i++)
+		if (st[i].used && st[i].sid == sid) return &st[i];
+	return NULL;
+}
+
+static struct stream *st_new(int fd, uint16_t sid)
+{
+	for (int i = 0; i < MAXS; i++) {
+		struct stream *s = &st[i];
+		if (s->used) continue;
+		memset(s, 0, sizeof(*s));
+		s->used = 1;
+		s->fd = fd;
+		s->sid = sid;
+		s->credit = peer_window;
+		int one = 1, sz = 1 << 20;
+		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+		setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+		struct epoll_event e = { .events = 0, .data.u32 = TAG_STREAM + (uint32_t)i };
+		epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &e);
+		return s;
+	}
+	return NULL;
+}
+
+static void st_maybe_done(struct stream *s)
+{
+	if (s->peer_closed && s->qlen == s->qoff && !s->wr_shut && !s->connecting) {
+		shutdown(s->fd, SHUT_WR);
+		s->wr_shut = 1;
+	}
+	if (s->eof_sent && s->wr_shut) st_free(s);
+}
+
+static void st_credit(struct stream *s)
+{
+	if (s->ack >= CREDIT_STEP || (s->ack && s->qlen == s->qoff)) {
+		uint32_t a = s->ack;
+		tx_frame(T_CREDIT, s->sid, &a, 4);
+		s->ack = 0;
+	}
+}
+
+/* socket -> DATA frames */
+static void st_read(struct stream *s)
+{
+	if (ctrlq_len || s->credit == 0) return;
+	char *p = tx_room(HDR + 1);
+	if (!p) return;
+	size_t n = BUFSZ - PADRES - inlen[fill] - HDR;
+	if (n > s->credit) n = s->credit;
+	ssize_t r = read(s->fd, p + HDR, n);
+	if (r > 0) {
+		put_hdr(p, T_DATA, s->sid, (uint32_t)r);
+		inlen[fill] += HDR + (size_t)r;
+		s->credit -= (uint32_t)r;
+		t_in_bytes += (uint64_t)r;
+	} else if (r == 0) {
+		tx_frame(T_CLOSE, s->sid, NULL, 0);
+		s->eof_sent = 1;
+		st_maybe_done(s);
+	} else if (errno != EAGAIN && errno != EINTR) {
+		st_reset(s, 1);
+	}
+}
+
+/* queued DATA -> socket */
+static void st_write(struct stream *s)
+{
+	while (s->qlen > s->qoff) {
+		ssize_t w = write(s->fd, s->q + s->qoff, s->qlen - s->qoff);
+		if (w < 0) {
+			if (errno == EAGAIN || errno == EINTR) break;
+			st_reset(s, 1);
+			return;
+		}
+		s->qoff += (size_t)w;
+		s->ack += (uint32_t)w;
+	}
+	if (s->qoff == s->qlen) s->qoff = s->qlen = 0;
+	st_credit(s);
+	st_maybe_done(s);
+}
+
+static void st_event(struct stream *s, uint32_t ev)
+{
+	if (s->connecting) {
+		int err = 0;
+		socklen_t l = sizeof(err);
+		getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &l);
+		if (err || (ev & EPOLLERR)) {
+			if (verbose) logm("stream %04x: connect :%d: %s", s->sid, s->port, strerror(err));
+			st_reset(s, 1);
+			return;
+		}
+		s->connecting = 0;
+		st_write(s);
+		if (s->used) st_update(s);
+		return;
+	}
+	if (ev & EPOLLERR) { st_reset(s, 1); return; }
+	if (ev & EPOLLIN) st_read(s);
+	if (s->used && (ev & EPOLLOUT)) st_write(s);
+	if (s->used && (ev & EPOLLHUP)) {
+		/* both directions closed: only clean if nothing is left */
+		if (s->eof_sent && s->qlen == s->qoff) st_free(s);
+		else st_reset(s, 1);
+	}
+	if (s->used) st_update(s);
+}
+
+/* ---- frames from the host ---- */
+static void frame_data(struct stream *s, const char *pay, uint32_t len)
+{
+	if (s->eof_sent && s->wr_shut) return;
+	if (s->qlen == s->qoff && !s->connecting) {
+		ssize_t w = write(s->fd, pay, len);
+		if (w < 0) {
+			if (errno != EAGAIN && errno != EINTR) { st_reset(s, 1); return; }
+			w = 0;
+		}
+		s->ack += (uint32_t)w;
+		pay += w;
+		len -= (uint32_t)w;
+	}
+	if (len) {
+		if (!s->q && !(s->q = malloc(WINDOW))) { st_reset(s, 1); return; }
+		if (s->qoff) {
+			memmove(s->q, s->q + s->qoff, s->qlen - s->qoff);
+			s->qlen -= s->qoff;
+			s->qoff = 0;
+		}
+		if (s->qlen + len > WINDOW) {
+			logm("stream %04x: peer overran the window", s->sid);
+			st_reset(s, 1);
+			return;
+		}
+		memcpy(s->q + s->qlen, pay, len);
+		s->qlen += len;
+	}
+	st_credit(s);
+	st_update(s);
+}
+
+static void frame_open(uint16_t sid, int port)
+{
+	int ok = 0;
+	for (int i = 0; i < nallow; i++) if (allow[i] == port) ok = 1;
+	if (!(sid & 0x8000) || !ok || st_find(sid)) { tx_frame(T_RESET, sid, NULL, 0); return; }
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
+				 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	struct stream *s = fd < 0 ? NULL : st_new(fd, sid);
+	if (!s) { if (fd >= 0) close(fd); tx_frame(T_RESET, sid, NULL, 0); return; }
+	s->port = port;
+	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+		if (errno != EINPROGRESS) { st_reset(s, 1); return; }
+		s->connecting = 1;
+	}
+	if (verbose) logm("stream %04x: host opened :%d", sid, port);
+	st_update(s);
+}
+
+static void session_reset_streams(void)
+{
+	for (int i = 0; i < MAXS; i++)
+		if (st[i].used) st_free(&st[i]);
+	ctrlq_len = 0;
+	if (fill >= 0) inlen[fill] = 0;
+	carry_len = 0;
+}
+
+static void session_end(const char *why)
+{
+	if (!linked) return;
+	logm("app session ended: %s", why);
+	linked = 0;
+	session_reset_streams();
+	unlink(APP_FLAG);
+	update_all();
+}
+
+static void handle_frame(const char *f)
+{
+	int type = (unsigned char)f[0];
+	uint16_t sid = rd16(f + 2);
+	uint32_t len = rd32(f + 4);
+	const char *pay = f + HDR;
+	last_rx = now_ms();
+	if (type == T_HELLO) {
+		if (len < 8 || rd32(pay) != PROTO_VERSION) {
+			logm("hello: unsupported version %u", len >= 4 ? rd32(pay) : 0);
+			return;
+		}
+		if (linked) session_end("new hello");
+		session_reset_streams();
+		peer_window = rd32(pay + 4);
+		if (peer_window < 4096) peer_window = 4096;
+		uint32_t h[2] = { PROTO_VERSION, WINDOW };
+		linked = 1;
+		tx_frame(T_HELLO, 0, h, sizeof(h));
+		int fd = open(APP_FLAG, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+		if (fd >= 0) close(fd);
+		logm("app session up, peer window %u KB", peer_window / 1024);
+		return;
+	}
+	if (!linked) return;
+	struct stream *s = st_find(sid);
+	switch (type) {
+	case T_OPEN:
+		frame_open(sid, len >= 2 ? rd16(pay) : 0);
+		break;
+	case T_DATA:
+		t_out_bytes += len;
+		if (s) frame_data(s, pay, len);
+		else tx_frame(T_RESET, sid, NULL, 0);
+		break;
+	case T_CLOSE:
+		if (s) { s->peer_closed = 1; st_maybe_done(s); if (s->used) st_update(s); }
+		break;
+	case T_CREDIT:
+		if (s && len >= 4) { s->credit += rd32(pay); st_update(s); }
+		break;
+	case T_RESET:
+		if (s) st_reset(s, 0);
+		break;
+	default:  /* PAD, PING, unknown */
+		break;
+	}
+}
+
+static int rx_error;
+
+static void rx_bytes(const char *p, size_t n)
+{
+	while (n && !rx_error) {
+		if (carry_len) {
+			size_t take;
+			if (carry_len < HDR) {
+				take = HDR - carry_len < n ? HDR - carry_len : n;
+				memcpy(carry + carry_len, p, take);
+				carry_len += take; p += take; n -= take;
+				if (carry_len < HDR) return;
+			}
+			uint32_t len = rd32(carry + 4);
+			if (len > MAXPAY) { rx_error = 1; return; }
+			size_t total = HDR + len;
+			take = total - carry_len < n ? total - carry_len : n;
+			memcpy(carry + carry_len, p, take);
+			carry_len += take; p += take; n -= take;
+			if (carry_len == total) { carry_len = 0; handle_frame(carry); }
+			continue;
+		}
+		if (n < HDR) { memcpy(carry, p, n); carry_len = n; return; }
+		uint32_t len = rd32(p + 4);
+		if (len > MAXPAY) { rx_error = 1; return; }
+		if (n < HDR + len) { memcpy(carry, p, n); carry_len = n; return; }
+		handle_frame(p);
+		p += HDR + len;
+		n -= HDR + len;
+	}
+}
+
+/* ---- OUT (host -> glasses) ---- */
+static void rx_submit(int i)
+{
+	struct iocb *p = &icb_out[i];
+	memset(p, 0, sizeof(*p));
+	p->aio_fildes = (uint32_t)t_out;
+	p->aio_lio_opcode = IOCB_CMD_PREAD;
+	p->aio_buf = (uint64_t)(uintptr_t)outb[i];
+	p->aio_nbytes = BUFSZ;
+	p->aio_data = (unsigned)i;
+	p->aio_flags = IOCB_FLAG_RESFD;
+	p->aio_resfd = (uint32_t)evfd;
+	if (io_submit_(actx, 1, &p) == 1) outbusy[i] = 1;
+	else logm("out submit: %s", strerror(errno));
+}
+
+static void aio_events(void)
+{
+	uint64_t cnt;
+	if (read(evfd, &cnt, sizeof(cnt)) < 0) return;
+	struct io_event evs[2 * MAXREQ];
+	struct timespec zero = { 0, 0 };
+	long n;
+	while ((n = io_getevents_(actx, 0, 2 * MAXREQ, evs, &zero)) > 0) {
+		for (long k = 0; k < n; k++) {
+			unsigned d = (unsigned)evs[k].data;
+			long res = (long)evs[k].res;
+			int i = (int)(d & 0xff);
+			if (d & 0x100) {             /* IN done */
+				inbusy[i] = 0;
+				inlen[i] = 0;
+				if (tx_full || ctrlq_len) {
+					tx_full = 0;
+					ctrl_drain();
+					update_all();
+				}
+				continue;
+			}
+			outbusy[i] = 0;             /* OUT done */
+			if (res > 0) {
+				rx_bytes(outb[i], (size_t)res);
+				if (rx_error) {
+					rx_error = 0;
+					session_end("bad frame");
+				}
+			}
+			if (usb_on && res >= 0) rx_submit(i);
+		}
+	}
+}
+
+/* ---- ep0 ---- */
+static void ep0_events(void)
+{
+	struct usb_functionfs_event ev[4];
+	ssize_t n = read(t_ep0, ev, sizeof(ev));
+	for (int i = 0; n > 0 && i < n / (ssize_t)sizeof(ev[0]); i++) {
+		switch (ev[i].type) {
+		case FUNCTIONFS_ENABLE:
+			logm("usb enabled");
+			usb_on = 1;
+			for (int j = 0; j < NREQ; j++) if (!outbusy[j]) rx_submit(j);
+			break;
+		case FUNCTIONFS_DISABLE:
+		case FUNCTIONFS_UNBIND:
+			logm(ev[i].type == FUNCTIONFS_DISABLE ? "usb disabled" : "usb unbind");
+			usb_on = 0;
+			session_end("usb link down");
+			break;
+		case FUNCTIONFS_SETUP:
+			if (ev[i].u.setup.bRequestType & USB_DIR_IN) { if (write(t_ep0, NULL, 0) < 0) {} }
+			else { if (read(t_ep0, NULL, 0) < 0) {} }
+			break;
+		default:
+			break;
+		}
+	}
+}
+
+static void do_accept(void)
+{
+	int fd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+	if (fd < 0) return;
+	if (!linked) { close(fd); return; }
+	uint16_t sid = 0;
+	for (int k = 0; k < 0x7fff && !sid; k++) {
+		uint16_t c = next_sid;
+		next_sid = next_sid >= 0x7fff ? 1 : next_sid + 1;
+		if (!st_find(c)) sid = c;
+	}
+	struct stream *s = sid ? st_new(fd, sid) : NULL;
+	if (!s) { close(fd); return; }
+	uint16_t port = (uint16_t)remote_port;
+	tx_frame(T_OPEN, sid, &port, 2);
+	if (verbose) logm("stream %04x: local client -> host :%d", sid, remote_port);
+	st_update(s);
+}
+
+static void on_term(int sig) { (void)sig; unlink(APP_FLAG); _exit(0); }
+
+static int tunnel_run(int ep0, int ep1, int ep2)
+{
+	t_ep0 = ep0; t_out = ep1; t_in = ep2;
+	for (int i = 0; i < MAXS; i++) st[i].fd = -1;
+	for (int i = 0; i < NREQ; i++)
+		if (posix_memalign((void **)&inb[i], 4096, BUFSZ) || posix_memalign((void **)&outb[i], 4096, BUFSZ)) return 1;
+	carry = malloc(HDR + MAXPAY);
+	if (!carry || io_setup_(2 * (unsigned)NREQ, &actx) < 0) { logm("io_setup: %s", strerror(errno)); return 1; }
+	unlink(APP_FLAG);
+	signal(SIGTERM, on_term);
+	signal(SIGINT, on_term);
+	fcntl(ep0, F_SETFL, fcntl(ep0, F_GETFL) | O_NONBLOCK);
+
+	epfd = epoll_create1(EPOLL_CLOEXEC);
+	evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	int one = 1;
+	setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)listen_port),
+				 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	if (bind(lfd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(lfd, 16) < 0) {
+		logm("listen 127.0.0.1:%d: %s", listen_port, strerror(errno));
+		return 1;
+	}
+	struct epoll_event e = { .events = EPOLLIN };
+	e.data.u32 = TAG_EVFD;   epoll_ctl(epfd, EPOLL_CTL_ADD, evfd, &e);
+	e.data.u32 = TAG_EP0;    epoll_ctl(epfd, EPOLL_CTL_ADD, ep0, &e);
+	e.data.u32 = TAG_LISTEN; epoll_ctl(epfd, EPOLL_CTL_ADD, lfd, &e);
+	logm("tunnel: 127.0.0.1:%d -> host :%d, host may open :%d%s", listen_port, remote_port, allow[0],
+	     nallow > 1 ? " (+more)" : "");
+
+	int64_t stat_at = now_ms() + 1000;
+	uint64_t po = 0, pi = 0;
+	for (;;) {
+		struct epoll_event evs[32];
+		int n = epoll_wait(epfd, evs, 32, 250);
+		for (int k = 0; k < n; k++) {
+			uint32_t tag = evs[k].data.u32;
+			if (tag == TAG_EVFD) aio_events();
+			else if (tag == TAG_EP0) ep0_events();
+			else if (tag == TAG_LISTEN) do_accept();
+			else if (tag >= TAG_STREAM && tag < TAG_STREAM + MAXS && st[tag - TAG_STREAM].used)
+				st_event(&st[tag - TAG_STREAM], evs[k].events);
+		}
+		int64_t t = now_ms();
+		if (linked) {
+			if (t - last_rx > 3000) session_end("no frames for 3 s");
+			else if (t - last_tx >= 1000 && fill < 0 && !ctrlq_len) tx_frame(T_PING, 0, NULL, 0);
+		}
+		tx_submit();
+		if (t >= stat_at) {
+			stat_at = t + 1000;
+			if (t_out_bytes != po || t_in_bytes != pi)
+				logm("data: to glasses %.1f MB/s, to host %.1f MB/s",
+				     (t_out_bytes - po) / 1048576.0, (t_in_bytes - pi) / 1048576.0);
+			po = t_out_bytes; pi = t_in_bytes;
+		}
+	}
+}
