@@ -940,7 +940,7 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 			/* DHCP of the phone's tethering, iptv.sh etc. rewrite resolv.conf: put our
 			 * line back in front within a second (a read; writes only on a change) */
 			if (dfd >= 0) resolv_mark(1);
-			if (t_out_bytes != po || t_in_bytes != pi)
+			if (verbose && (t_out_bytes != po || t_in_bytes != pi))
 				logm("data: to glasses %.1f MB/s, to host %.1f MB/s",
 				     (t_out_bytes - po) / 1048576.0, (t_in_bytes - pi) / 1048576.0);
 			po = t_out_bytes; pi = t_in_bytes;
