@@ -70,3 +70,4 @@ jobs:
             USB Tunnel for XREAL One Pro: video, the launcher control channel, DNS, TCP, UDP and NTP of the glasses over one USB bulk channel to the phone.
             Install on the glasses with `xreal-pkg install xbulk` (package `xreal-xbulk.tar.gz`); the phone side ships in the cast-cancel Magisk module (root) or XREAL Stream (no root).
             Off by default: enable it in the launcher's Settings -> "USB Tunnel" / "Internet via Tunnel".
+            With the `kmods` package (tun.ko) "Internet via Tunnel" also brings up xtun0 (hev-socks5-tunnel, MIT): NFS/SMB mounts of the kernel and static programs (busybox wget, xcurl, xtorr) go through the tunnel too. ssh of the glasses over the tunnel: phone 127.0.0.1:8022.
