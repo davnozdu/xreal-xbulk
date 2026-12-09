@@ -341,7 +341,7 @@ static void *dns_thread(void *arg)
 	struct dnsq *d = arg;
 	unsigned char ans[4096];
 	int n = 0, rcode = 0;
-	int fd = android_res_nquery(0 /* default network */, d->q, d->len, 0);
+	int fd = android_res_nsend(0 /* default network */, d->q, d->len, 0);
 	if (fd >= 0) {
 		struct pollfd p = { .fd = fd, .events = POLLIN };
 		if (poll(&p, 1, 5000) == 1) n = android_res_nresult(fd, &rcode, ans, sizeof(ans));
