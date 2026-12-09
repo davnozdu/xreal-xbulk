@@ -98,3 +98,16 @@ that destination go to 127.0.0.1:<relay port>; xbulkd sends them as UDP frames, 
 phone sends them from a socket connected to the destination and returns the replies.
 A flow is keyed by the app socket's local port and the destination, and is closed after
 2 minutes without traffic on the glasses (3 on the phone).
+
+## HELLO from the phone: LAN
+
+After the feature bits the phone may add u32 IPv4 (network order) and u32 prefix length
+of its Wi-Fi/Ethernet network. xbulkd writes it to `/tmp/xbulk.lan` ("192.168.0.143/24")
+while the session lasts; the file manager scans that network for NFS/SMB servers.
+
+## SOCKS5 on the glasses
+
+xbulkd listens on 127.0.0.1:1080 (`-S`, 0 = off): SOCKS5 without authentication, CONNECT
+to IPv4/IPv6 addresses (no names, no UDP ASSOCIATE). It is the same CONNECT/OPENED as a
+libxtun request; `xbulk-tun.sh` puts hev-socks5-tunnel on `xtun0` in front of it, so the
+kernel (NFS/SMB mounts) and static programs reach the network through the tunnel.

@@ -21,6 +21,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <android/multinetwork.h>
 #include <linux/usbdevice_fs.h>
 #include <netinet/in.h>
@@ -697,8 +699,30 @@ static void session(const char *node)
 	linked = 0;
 	wmax = 256 * 1024;
 	last_rx = last_tx = now_ms();
-	uint32_t h[3] = { 1, WINDOW, HELLO_DNS | HELLO_UDP };
-	send_frame(T_HELLO, 0, h, 12);
+	/* HELLO: version, window, features, then the phone's LAN (Wi-Fi) IPv4 and prefix
+	 * length, so the glasses can look for servers on that network (file manager) */
+	uint32_t h[5] = { 1, WINDOW, HELLO_DNS | HELLO_UDP, 0, 0 };
+	struct ifaddrs *ifa = NULL;
+	if (getifaddrs(&ifa) == 0) {
+		for (int pass = 0; pass < 2 && !h[3]; pass++)
+			for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+				if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || !p->ifa_netmask) continue;
+				if (!(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK)) continue;
+				/* Wi-Fi or Ethernet first; never the glasses' own USB link (169.254) */
+				if (pass == 0 && strncmp(p->ifa_name, "wlan", 4) && strncmp(p->ifa_name, "eth", 3)) continue;
+				uint32_t a = ((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr;
+				uint32_t m = ntohl(((struct sockaddr_in *)p->ifa_netmask)->sin_addr.s_addr);
+				if ((ntohl(a) >> 16) == 0xa9fe || ((ntohl(a) >> 24) == 10 && pass == 1)) continue;
+				uint32_t bits = 0;
+				while (m & 0x80000000u) { bits++; m <<= 1; }
+				if (bits < 16 || bits > 30) continue;
+				memcpy(&h[3], &a, 4);
+				h[4] = bits;
+				break;
+			}
+		freeifaddrs(ifa);
+	}
+	send_frame(T_HELLO, 0, h, 20);
 
 	unsigned char *rb = malloc(READ_MAX), *acc = malloc(HDR + WINDOW + READ_MAX);
 	size_t have = 0;

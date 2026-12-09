@@ -30,6 +30,7 @@ enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE
 #define HELLO_DNS 1u                 /* HELLO feature bit: the phone answers T_DNSQ */
 #define HELLO_UDP 2u                 /* HELLO feature bit: the phone relays UDP flows */
 #define UDP_FLAG "/tmp/xbulk.udp"   /* libxtun hands UDP to us while this exists */
+#define LAN_FILE "/tmp/xbulk.lan"   /* the phone's LAN, "192.168.0.143/24" (file manager scan) */
 #define MAXU 128
 #define UDP_IDLE_MS 120000
 #define TAG_EVFD 1
@@ -581,6 +582,7 @@ static void session_end(const char *why)
 	unlink(DNS_FLAG);
 	peer_udp = 0;
 	unlink(UDP_FLAG);
+	unlink(LAN_FILE);
 	for (int i = 0; i < MAXU; i++) if (uf[i].used) ufree(&uf[i], 0);
 	session_reset_streams();
 	unlink(APP_FLAG);
@@ -614,6 +616,17 @@ static void handle_frame(const char *f)
 		for (int i = 0; i < MAXU; i++) if (uf[i].used) ufree(&uf[i], 0);
 		peer_udp = len >= 12 && (rd32(pay + 8) & HELLO_UDP) && rfd >= 0;
 		if (peer_udp && (fd = open(UDP_FLAG, O_CREAT | O_WRONLY | O_TRUNC, 0644)) >= 0) close(fd);
+		unlink(LAN_FILE);
+		if (len >= 20 && rd32(pay + 12) && rd32(pay + 16) >= 16 && rd32(pay + 16) <= 30) {
+			char a[32], line[48];
+			uint32_t ip = rd32(pay + 12);
+			if (inet_ntop(AF_INET, &ip, a, sizeof(a)) &&
+			    (fd = open(LAN_FILE, O_CREAT | O_WRONLY | O_TRUNC, 0644)) >= 0) {
+				int n = snprintf(line, sizeof(line), "%s/%u\n", a, rd32(pay + 16));
+				if (write(fd, line, (size_t)n) < 0) {}
+				close(fd);
+			}
+		}
 		logm("app session up, peer window %u KB%s%s", peer_window / 1024, peer_dns ? ", DNS via the phone" : "",
 		     peer_udp ? ", UDP via the phone" : "");
 		return;
@@ -918,7 +931,7 @@ static void do_dns(void)
 	}
 }
 
-static void on_term(int sig) { (void)sig; unlink(APP_FLAG); unlink(DNS_FLAG); unlink(UDP_FLAG); resolv_mark(0); _exit(0); }
+static void on_term(int sig) { (void)sig; unlink(APP_FLAG); unlink(DNS_FLAG); unlink(UDP_FLAG); unlink(LAN_FILE); resolv_mark(0); _exit(0); }
 
 static int tunnel_run(int ep0, int ep1, int ep2)
 {

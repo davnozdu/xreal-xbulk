@@ -410,6 +410,12 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
 	int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (s < 0) { errno = saved; return (int)sys_connect(fd, addr, len); }
 	struct timeval tv = { 20, 0 };               /* the phone gives up on a connect after 15 s */
+	/* a connect timeout of the caller (SO_SNDTIMEO, as the kernel honours it) is kept */
+	struct timeval utv = { 0, 0 };
+	socklen_t ul = sizeof(utv);
+	int user_to = getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &utv, &ul) == 0 && (utv.tv_sec || utv.tv_usec) &&
+		      (utv.tv_sec < tv.tv_sec);
+	if (user_to) tv = utv;
 	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	struct sockaddr_in xb = { .sin_family = AF_INET, .sin_port = htons(REDIR_PORT),
 				  .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
@@ -430,9 +436,15 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
 		memcpy(req + 4, &a->sin6_addr, 16);
 	}
 	unsigned char st = 255;
+	ssize_t rr = -2;
 	if (sys_connect(s, (struct sockaddr *)&xb, sizeof(xb)) != 0 ||
-	    write(s, req, sizeof(req)) != (ssize_t)sizeof(req) || read(s, &st, 1) != 1)
+	    write(s, req, sizeof(req)) != (ssize_t)sizeof(req) || (rr = read(s, &st, 1)) != 1)
 		st = 255;
+	if (rr < 0 && rr != -2 && user_to && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+		close(s);                                 /* the caller's connect timeout ran out */
+		errno = ETIMEDOUT;
+		return -1;
+	}
 	if (st == 255) {                              /* no tunnel: the old path */
 		close(s);
 		errno = saved;
