@@ -381,7 +381,7 @@ int main(int argc, char **argv)
 		case 'R': remote_port = atoi(optarg); break;
 		case 'I': redir_port = atoi(optarg); break;
 		case 'A':
-			if (nallow == 1 && allow[0] == 8764 && !allow_set) nallow = 0;
+			if (!allow_set) nallow = 0;
 			allow_set = 1;
 			if (nallow < 8) allow[nallow++] = atoi(optarg);
 			break;

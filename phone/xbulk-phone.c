@@ -8,6 +8,7 @@
  *  - CONNECT from the glasses (libxtun: apps' internet) -> TCP connect from the phone;
  *  - OPEN :8765 from the glasses (XREAL Stream media) -> this phone's 127.0.0.1:8765;
  *  - 127.0.0.1:18764 here -> the glasses' launcher :8764 (XREAL Stream control);
+ *  - 127.0.0.1:8022 here -> the glasses' ssh :22 (adb forward tcp:N tcp:8022, then ssh -p N);
  *  - re-scans every second, so unplug/replug and glasses reboots just reconnect.
  *
  *  - UDP flows of the glasses' apps (T_UDPOPEN/T_UDP) -> a connected UDP socket here;
@@ -572,12 +573,15 @@ static void handle(int type, uint16_t sid, const unsigned char *p, uint32_t len)
 }
 
 /* ---------------- control listener for XREAL Stream ---------------- */
-static int ctl_fd = -1;
 static uint16_t next_sid = 0x8001;
+static pthread_mutex_t sid_lock = PTHREAD_MUTEX_INITIALIZER;
+struct fwd { int fd; uint16_t local, remote; };
+static struct fwd fwds[] = { { -1, CTL_PORT, 8764 }, { -1, 8022, 22 } };
 
 static void *ctl_thread(void *arg)
 {
-	(void)arg;
+	struct fwd *f = arg;
+	int ctl_fd = f->fd;
 	/* the listener lives as long as the daemon: XREAL Stream sees that the daemon is
 	 * installed (and leaves USB to it) even while no glasses are linked */
 	for (;;) {
@@ -590,11 +594,13 @@ static void *ctl_thread(void *arg)
 			close(c);
 			continue;
 		}
+		pthread_mutex_lock(&sid_lock);
 		uint16_t sid = next_sid;
 		next_sid = next_sid >= 0xffff ? 0x8001 : next_sid + 1;
+		pthread_mutex_unlock(&sid_lock);
 		struct stream *s = st_new(sid, c);
 		if (!s) { close(c); continue; }
-		uint16_t port = 8764;
+		uint16_t port = f->remote;
 		send_frame(T_OPEN, sid, &port, 2);
 		st_start(s);
 	}
@@ -751,16 +757,19 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-v")) verbose = 1;
 	signal(SIGPIPE, SIG_IGN);
 	logm("started");
-	ctl_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	int one = 1;
-	setsockopt(ctl_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(CTL_PORT),
-				 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-	pthread_t ct;
-	if (bind(ctl_fd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(ctl_fd, 8) == 0)
-		pthread_create(&ct, NULL, ctl_thread, NULL);
-	else
-		logm("listen 127.0.0.1:%d: %s", CTL_PORT, strerror(errno));
+	for (size_t i = 0; i < sizeof(fwds) / sizeof(fwds[0]); i++) {
+		struct fwd *f = &fwds[i];
+		f->fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		int one = 1;
+		setsockopt(f->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(f->local),
+					 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		pthread_t ct;
+		if (bind(f->fd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(f->fd, 8) == 0)
+			pthread_create(&ct, NULL, ctl_thread, f);
+		else
+			logm("listen 127.0.0.1:%d: %s", f->local, strerror(errno));
+	}
 	char node[64];
 	for (;;) {
 		if (find_glasses(node, sizeof(node)) == 0) session(node);

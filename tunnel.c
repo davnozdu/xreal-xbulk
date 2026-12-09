@@ -83,7 +83,7 @@ static uint32_t peer_window = 256 * 1024;
 static uint16_t next_sid = 1;
 static int64_t last_rx, last_tx;
 static int listen_port = 8765, remote_port = 8765;
-static int allow[8] = { 8764 }, nallow = 1;
+static int allow[8] = { 8764, 22 }, nallow = 2;   /* launcher control, ssh */
 static int verbose;
 
 static char *inb[MAXREQ], *outb[MAXREQ];
