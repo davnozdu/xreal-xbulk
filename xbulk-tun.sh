@@ -2,7 +2,7 @@
 # xbulk-tun.sh on|off - IP route through the USB tunnel for what libxtun cannot reach:
 # the kernel (NFS and SMB mounts), static programs (busybox wget, xcurl, xtorr).
 # tun0 (tun.ko from /usrdata/kmods) + hev-socks5-tunnel -> SOCKS5 of xbulkd (127.0.0.1:1080)
-# -> phone. Routes have a high metric: a tethering default route, if any, still wins.
+# -> phone. Its /1 routes take precedence over any default route (tethering included).
 # Part of "Internet via Tunnel"; everything is undone by "off" or a reboot.
 B=/usrdata/opt/xbulk
 K=/usrdata/kmods
@@ -58,8 +58,11 @@ CONF
     $H $Y || { echo "tun: hev-socks5-tunnel did not start"; exit 1; }
     for i in 1 2 3 4 5 6 7 8 9 10; do ip link show xtun0 >/dev/null 2>&1 && break; sleep 0.3; done
     ip link set xtun0 up
-    # a default route behind any other one (tethering keeps its own, metric 0)
-    ip route add default dev xtun0 metric 900 2>/dev/null
+    # "Internet via Tunnel" means all of it: two /1 routes win over any default route
+    # (the phone's USB network keeps a dead default when tethering is off); the USB
+    # link networks (169.254.x) stay direct
+    ip route add 0.0.0.0/1 dev xtun0 2>/dev/null
+    ip route add 128.0.0.0/1 dev xtun0 2>/dev/null
     echo "tun: xtun0 up (kernel and static programs via the tunnel)"
     ;;
 off)
