@@ -2,7 +2,10 @@ name: xbulk
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -36,3 +39,24 @@ jobs:
             libxtun.so
             xbulk-phone
             *.sh
+      - name: xreal-pkg package (tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p dist && cp xbulkd libxtun.so xbulk-phone dist/
+          sh xpkg/make.sh "$GITHUB_REF_NAME" dist "$PWD/dist/xreal-xbulk.tar.gz"
+          (cd dist && sha256sum xreal-xbulk.tar.gz xbulkd libxtun.so xbulk-phone > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Publish release (tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/xreal-xbulk.tar.gz
+            dist/xbulkd
+            dist/libxtun.so
+            dist/xbulk-phone
+            dist/SHA256SUMS.txt
+          body: |
+            USB Tunnel for XREAL One Pro: video, the launcher control channel, DNS, TCP, UDP and NTP of the glasses over one USB bulk channel to the phone.
+            Install on the glasses with `xreal-pkg install xbulk` (package `xreal-xbulk.tar.gz`); the phone side ships in the cast-cancel Magisk module (root) or XREAL Stream (no root).
+            Off by default: enable it in the launcher's Settings -> "USB Tunnel" / "Internet via Tunnel".
