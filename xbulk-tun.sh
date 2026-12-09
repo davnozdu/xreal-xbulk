@@ -1,0 +1,72 @@
+#!/bin/sh
+# xbulk-tun.sh on|off - IP route through the USB tunnel for what libxtun cannot reach:
+# the kernel (NFS and SMB mounts), static programs (busybox wget, xcurl, xtorr).
+# tun0 (tun.ko from /usrdata/kmods) + hev-socks5-tunnel -> SOCKS5 of xbulkd (127.0.0.1:1080)
+# -> phone. Routes have a high metric: a tethering default route, if any, still wins.
+# Part of "Internet via Tunnel"; everything is undone by "off" or a reboot.
+B=/usrdata/opt/xbulk
+K=/usrdata/kmods
+H=$B/hev-socks5-tunnel
+Y=/tmp/xbulk-hev.yml
+P=/tmp/xbulk-hev.pid
+LOG=/tmp/xbulk.log
+GUARD=$B/.tun-loading            # left behind if the glasses died while loading tun.ko
+exec >> $LOG 2>&1
+ip() { busybox ip "$@"; }
+running() { [ -f $P ] && kill -0 "$(cat $P)" 2>/dev/null; }
+
+tun_dev() {
+    [ -c /dev/net/tun ] && return 0
+    if ! grep -q '^tun ' /proc/modules; then
+        [ -e $K/disable ] && { echo "tun: kernel modules disabled ($K/disable)"; return 1; }
+        [ -e $GUARD ] && { echo "tun: the last tun.ko load did not finish - not trying again (rm $GUARD)"; return 1; }
+        [ -f $K/tun.ko ] && [ -x $K/kmod.sh ] || { echo "tun: no $K/tun.ko"; return 1; }
+        touch $GUARD; sync
+        KM=$K $K/kmod.sh check >/dev/null 2>&1 && KM=$K $K/kmod.sh load tun
+        rm -f $GUARD; sync
+        grep -q '^tun ' /proc/modules || { echo "tun: tun.ko did not load"; return 1; }
+    fi
+    mkdir -p /dev/net
+    [ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200
+    [ -c /dev/net/tun ]
+}
+
+case "$1" in
+on)
+    [ -x $H ] || exit 0
+    running && exit 0
+    mkdir /tmp/xbulk-tun.lock 2>/dev/null || exit 0      # one starter at a time
+    trap 'rmdir /tmp/xbulk-tun.lock' EXIT
+    # not in the first seconds of a boot (the same rule as the module loader)
+    while [ "$(cut -d. -f1 /proc/uptime)" -lt 40 ]; do sleep 5; done
+    tun_dev || exit 1
+    cat > $Y <<CONF
+tunnel:
+  name: xtun0
+  mtu: 8500
+  ipv4: 198.18.0.1
+socks5:
+  port: 1080
+  address: 127.0.0.1
+  udp: 'udp'
+misc:
+  log-file: null
+  log-level: error
+  connect-timeout: 15000
+  pid-file: $P
+CONF
+    $H $Y || { echo "tun: hev-socks5-tunnel did not start"; exit 1; }
+    for i in 1 2 3 4 5 6 7 8 9 10; do ip link show xtun0 >/dev/null 2>&1 && break; sleep 0.3; done
+    ip link set xtun0 up
+    # a default route behind any other one (tethering keeps its own, metric 0)
+    ip route add default dev xtun0 metric 900 2>/dev/null
+    echo "tun: xtun0 up (kernel and static programs via the tunnel)"
+    ;;
+off)
+    running && kill "$(cat $P)"
+    rm -f $P $Y
+    echo "tun: off"
+    ;;
+*) echo "usage: $0 on|off" >&2; exit 2 ;;
+esac
+exit 0

@@ -9,7 +9,9 @@ echo xbulk > "$P/pkg/ID"; echo "$VER" > "$P/pkg/VERSION"
 cp "$HERE/xpkg/postinst.sh" "$P/pkg/postinst.sh"; : > "$P/pkg/conffiles"
 install -m 755 "$D/xbulkd" "$P/opt/xbulk/xbulkd"
 install -m 644 "$D/libxtun.so" "$P/opt/xbulk/libxtun.so"
-for f in xbulk-up.sh xbulk-down.sh xbulk-watch.sh xbulk-boot.sh xbulk-pre.sh xbulk-preload.sh; do
+install -m 755 "$D/hev-socks5-tunnel" "$P/opt/xbulk/hev-socks5-tunnel"
+install -m 644 "$D/hev-socks5-tunnel.LICENSE" "$P/opt/xbulk/hev-socks5-tunnel.LICENSE"
+for f in xbulk-up.sh xbulk-down.sh xbulk-watch.sh xbulk-boot.sh xbulk-pre.sh xbulk-preload.sh xbulk-tun.sh; do
     install -m 755 "$HERE/$f" "$P/opt/xbulk/$f"
 done
 chmod 755 "$P/pkg/postinst.sh"

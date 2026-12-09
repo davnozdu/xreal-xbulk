@@ -37,6 +37,7 @@ enum { T_HELLO = 1, T_OPEN = 2, T_CONNECT = 3, T_OPENED = 4, T_DATA = 5, T_CLOSE
 #define TAG_LISTEN 3
 #define TAG_REDIR 4
 #define TAG_DNS 5
+#define TAG_SOCKS 6
 #define REDIR_HDR 20           /* libxtun request: u8 ver, u8 family, u16 port (BE), u8 addr[16] */
 #define TAG_STREAM 16
 #define TAG_UDP (TAG_STREAM + MAXS)
@@ -53,15 +54,16 @@ struct stream {
 	int wait_open;           /* redirect: CONNECT sent, waiting for OPENED */
 	int async;               /* redirect for a non-blocking connect: no result byte */
 	int is_udp;              /* redirect: a UDP flow request (version 3), see uflow */
+	int socks;               /* SOCKS5 client (tun2socks for the kernel and static programs): 1 greeting, 2 request */
 	size_t hdr_len;
-	unsigned char hdr[REDIR_HDR];
+	unsigned char hdr[64];
 	int peer_closed;         /* CLOSE received: shut the socket's write side when q drains */
 	int wr_shut;
 	uint32_t ev;             /* current epoll mask */
 };
 
 static struct stream st[MAXS];
-static int epfd, evfd, t_ep0, t_out, t_in, lfd = -1, rfd = -1, dfd = -1;
+static int epfd, evfd, t_ep0, t_out, t_in, lfd = -1, rfd = -1, dfd = -1, sfd = -1;
 static int peer_dns, peer_udp;
 /* UDP flows: an app's datagrams to one internet address go to a relay socket here
  * (127.0.0.1:<port>), travel as T_UDP and leave the phone from a socket connected there */
@@ -77,6 +79,7 @@ static struct uflow {
 static struct { uint16_t tag; int used; struct sockaddr_storage from; socklen_t fromlen; } dpend[DNS_PEND];
 static uint16_t dns_tag;
 static int redir_port = 1081;    /* -I: internet redirect port for libxtun (0 = off) */
+static int socks_port = 1080;    /* -S: SOCKS5 (CONNECT, IPv4/IPv6) for tun2socks (0 = off) */
 static aio_context_t actx;
 static int usb_on, linked, tx_full;
 static uint32_t peer_window = 256 * 1024;
@@ -376,6 +379,56 @@ static void st_write(struct stream *s)
 	st_maybe_done(s);
 }
 
+/* SOCKS5 without authentication, CONNECT to an IPv4/IPv6 address (tun2socks sends
+ * addresses; names are resolved by the client through 127.0.0.1:53). The reply waits
+ * for the phone's T_OPENED like a libxtun version 1 request. */
+static void socks_read(struct stream *s, uint32_t ev)
+{
+	if (ev & (EPOLLERR | EPOLLHUP)) { st_free(s); return; }
+	ssize_t r = read(s->fd, s->hdr + s->hdr_len, sizeof(s->hdr) - s->hdr_len);
+	if (r <= 0) { if (r == 0 || (errno != EAGAIN && errno != EINTR)) st_free(s); return; }
+	s->hdr_len += (size_t)r;
+	if (s->socks == 1) {
+		if (s->hdr_len < 2) return;
+		size_t need = 2 + s->hdr[1];
+		if (s->hdr[0] != 5 || need > sizeof(s->hdr)) { st_free(s); return; }
+		if (s->hdr_len < need) return;
+		int noauth = 0;
+		for (size_t i = 2; i < need; i++) if (s->hdr[i] == 0) noauth = 1;
+		unsigned char ans[2] = { 5, (unsigned char)(noauth ? 0 : 0xff) };
+		if (write(s->fd, ans, 2) != 2 || !noauth) { st_free(s); return; }
+		memmove(s->hdr, s->hdr + need, s->hdr_len - need);
+		s->hdr_len -= need;
+		s->socks = 2;
+	}
+	if (s->hdr_len < 4) return;
+	int atyp = s->hdr[3], alen = atyp == 1 ? 4 : atyp == 4 ? 16 : -1;
+	unsigned char code = 0;
+	if (s->hdr[0] != 5) { st_free(s); return; }
+	if (s->hdr[1] != 1) code = 7;            /* only CONNECT */
+	else if (alen < 0) code = 8;             /* no domain names */
+	if (!code && s->hdr_len < (size_t)(4 + alen + 2)) return;
+	if (code) {
+		unsigned char ans[10] = { 5, code, 0, 1 };
+		if (write(s->fd, ans, 10) < 0) {}
+		st_free(s);
+		return;
+	}
+	unsigned char pay[20];
+	pay[0] = (unsigned char)(atyp == 1 ? 4 : 6); pay[1] = 0;
+	memcpy(pay + 2, s->hdr + 4 + alen, 2);          /* port, network order */
+	memcpy(pay + 4, s->hdr + 4, (size_t)alen);
+	s->wait_hdr = 0;
+	s->wait_open = 1;
+	tx_frame(T_CONNECT, s->sid, pay, atyp == 1 ? 8 : 20);
+	if (verbose) {
+		char a[64] = "?";
+		inet_ntop(atyp == 1 ? AF_INET : AF_INET6, s->hdr + 4, a, sizeof(a));
+		logm("stream %04x: socks %s port %u", s->sid, a, (unsigned)(pay[2] << 8 | pay[3]));
+	}
+	st_update(s);
+}
+
 static void st_event(struct stream *s, uint32_t ev)
 {
 	if (s->connecting) {
@@ -392,6 +445,7 @@ static void st_event(struct stream *s, uint32_t ev)
 		if (s->used) st_update(s);
 		return;
 	}
+	if (s->wait_hdr && s->socks) { socks_read(s, ev); return; }
 	if (s->wait_hdr) {
 		if (ev & (EPOLLERR | EPOLLHUP)) { st_free(s); return; }
 		ssize_t r = read(s->fd, s->hdr + s->hdr_len, REDIR_HDR - s->hdr_len);
@@ -603,6 +657,18 @@ static void handle_frame(const char *f)
 			}
 			s->wait_open = 0;
 			st_update(s);
+		} else if (s && s->wait_open && s->socks) {
+			int32_t err = len >= 4 ? (int32_t)rd32(pay) : 111;
+			unsigned char ans[10] = { 5, (unsigned char)(err == 0 ? 0 : err == ECONNREFUSED ? 5 :
+						 err == ENETUNREACH ? 3 : err == ETIMEDOUT ? 4 : err == EHOSTUNREACH ? 4 : 1), 0, 1 };
+			if (write(s->fd, ans, 10) != 10 || err != 0) {
+				if (err == 0) st_reset(s, 1);
+				else st_free(s);
+				break;
+			}
+			s->wait_open = 0;
+			s->socks = 0;
+			st_update(s);
 		} else if (s && s->wait_open) {
 			int32_t err = len >= 4 ? (int32_t)rd32(pay) : 111;
 			unsigned char st = err == 0 ? 0 : (unsigned char)(err > 0 && err < 255 ? err : 111);
@@ -769,10 +835,11 @@ static void do_accept(void)
 
 /* libxtun (LD_PRELOAD in apps) hands over internet connections here; the first byte we
  * write back is the result: 0 connected, errno from the phone, 255 = no tunnel (go direct). */
-static void do_accept_redir(void)
+static void do_accept_redir(int socks)
 {
-	int fd = accept4(rfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+	int fd = accept4(socks ? sfd : rfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 	if (fd < 0) return;
+	if (!linked && socks) { close(fd); return; }
 	if (!linked) {
 		unsigned char no = 255;
 		if (write(fd, &no, 1) < 0) {}
@@ -793,6 +860,7 @@ static void do_accept_redir(void)
 		return;
 	}
 	s->wait_hdr = 1;
+	s->socks = socks;
 	st_update(s);
 }
 
@@ -879,6 +947,17 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 		logm("listen 127.0.0.1:%d: %s", listen_port, strerror(errno));
 		return 1;
 	}
+	if (socks_port) {
+		sfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		struct sockaddr_in r = { .sin_family = AF_INET, .sin_port = htons((uint16_t)socks_port),
+					 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		if (bind(sfd, (struct sockaddr *)&r, sizeof(r)) < 0 || listen(sfd, 64) < 0) {
+			logm("listen 127.0.0.1:%d: %s (SOCKS5 off)", socks_port, strerror(errno));
+			close(sfd);
+			sfd = -1;
+		}
+	}
 	if (redir_port) {
 		rfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 		setsockopt(rfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -907,6 +986,7 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 	e.data.u32 = TAG_LISTEN; epoll_ctl(epfd, EPOLL_CTL_ADD, lfd, &e);
 	if (rfd >= 0) { e.data.u32 = TAG_REDIR; epoll_ctl(epfd, EPOLL_CTL_ADD, rfd, &e); }
 	if (dfd >= 0) { e.data.u32 = TAG_DNS; epoll_ctl(epfd, EPOLL_CTL_ADD, dfd, &e); }
+	if (sfd >= 0) { e.data.u32 = TAG_SOCKS; epoll_ctl(epfd, EPOLL_CTL_ADD, sfd, &e); }
 	logm("tunnel: 127.0.0.1:%d -> host :%d, host may open :%d%s", listen_port, remote_port, allow[0],
 	     nallow > 1 ? " (+more)" : "");
 
@@ -920,7 +1000,8 @@ static int tunnel_run(int ep0, int ep1, int ep2)
 			if (tag == TAG_EVFD) aio_events();
 			else if (tag == TAG_EP0) ep0_events();
 			else if (tag == TAG_LISTEN) do_accept();
-			else if (tag == TAG_REDIR) do_accept_redir();
+			else if (tag == TAG_REDIR) do_accept_redir(0);
+			else if (tag == TAG_SOCKS) do_accept_redir(1);
 			else if (tag == TAG_DNS) do_dns();
 			else if (tag >= TAG_UDP && tag < TAG_UDP + MAXU && uf[tag - TAG_UDP].used)
 				udp_event(&uf[tag - TAG_UDP]);

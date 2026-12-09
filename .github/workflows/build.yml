@@ -25,6 +25,14 @@ jobs:
           aarch64-linux-gnu-strip libxtun.so
           aarch64-linux-gnu-objdump -T libxtun.so | tee /dev/stderr | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 | tee ver.txt
           [ "$(cat ver.txt)" = GLIBC_2.17 ]
+      - name: Build hev-socks5-tunnel 2.21.0 (tun2socks, MIT; aarch64 static)
+        run: |
+          curl -fsSL -o hev.tar.xz https://github.com/heiher/hev-socks5-tunnel/releases/download/2.21.0/hev-socks5-tunnel-2.21.0.tar.xz
+          mkdir hev && tar xJf hev.tar.xz -C hev --strip-components=1
+          make -C hev -j"$(nproc)" CROSS_PREFIX=aarch64-linux-gnu- ENABLE_STATIC=1 >/dev/null
+          cp hev/bin/hev-socks5-tunnel . && aarch64-linux-gnu-strip hev-socks5-tunnel
+          file hev-socks5-tunnel | tee /dev/stderr | grep -q 'statically linked'
+          cp hev/License hev-socks5-tunnel.LICENSE 2>/dev/null || cp hev/LICENSE hev-socks5-tunnel.LICENSE
       - name: Build xbulk-phone (Android 10+ arm64, NDK)
         run: |
           CC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang
@@ -38,11 +46,13 @@ jobs:
             xbulkd
             libxtun.so
             xbulk-phone
+            hev-socks5-tunnel
+            hev-socks5-tunnel.LICENSE
             *.sh
       - name: xreal-pkg package (tags)
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          mkdir -p dist && cp xbulkd libxtun.so xbulk-phone dist/
+          mkdir -p dist && cp xbulkd libxtun.so xbulk-phone hev-socks5-tunnel hev-socks5-tunnel.LICENSE dist/
           sh xpkg/make.sh "$GITHUB_REF_NAME" dist "$PWD/dist/xreal-xbulk.tar.gz"
           (cd dist && sha256sum xreal-xbulk.tar.gz xbulkd libxtun.so xbulk-phone > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt

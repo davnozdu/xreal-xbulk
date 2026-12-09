@@ -19,6 +19,7 @@
  *   xbulkd [-m /dev/usb-ffs/xbulk] [-v] [-L 8765] [-R 8765] [-A 8764 ...]
  *     -L/-R local listen port / port opened on the phone, -A allowed port (repeat)
  *     -I port  internet redirect for libxtun (default 1081, 0 = off)
+ *     -S port  SOCKS5 CONNECT for tun2socks (default 1080, 0 = off)
  *     -b  bench: discard OUT, feed IN with zeros, print MB/s every second
  *     -e  echo: every OUT transfer is written back on IN (latency test)
  *     -q N  requests queued per direction (1..32, default 4)
@@ -371,7 +372,7 @@ static int open_ep(const char *name, int flags)
 int main(int argc, char **argv)
 {
 	int opt, allow_set = 0;
-	while ((opt = getopt(argc, argv, "m:beq:z:vL:R:A:I:")) != -1) {
+	while ((opt = getopt(argc, argv, "m:beq:z:vL:R:A:I:S:")) != -1) {
 		switch (opt) {
 		case 'm': mnt = optarg; break;
 		case 'b': bench = 1; break;
@@ -380,6 +381,7 @@ int main(int argc, char **argv)
 		case 'L': listen_port = atoi(optarg); break;
 		case 'R': remote_port = atoi(optarg); break;
 		case 'I': redir_port = atoi(optarg); break;
+		case 'S': socks_port = atoi(optarg); break;
 		case 'A':
 			if (!allow_set) nallow = 0;
 			allow_set = 1;
