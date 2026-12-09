@@ -234,6 +234,7 @@ static struct uflow *ufind(uint16_t sid)
 	return NULL;
 }
 
+static struct stream *st_find(uint16_t sid);
 static int sid_free(uint16_t sid) { return !st_find(sid) && !ufind(sid); }
 
 static void ufree(struct uflow *u, int tell)
