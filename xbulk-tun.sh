@@ -55,7 +55,9 @@ misc:
   connect-timeout: 15000
   pid-file: $P
 CONF
-    $H $Y || { echo "tun: hev-socks5-tunnel did not start"; exit 1; }
+    # static glibc probes rseq (syscall 293), which kernel 4.9 lacks: harmless ENOSYS, but the
+    # vendor kernel dumps the registers to dmesg for it - switch the probe off
+    GLIBC_TUNABLES=glibc.pthread.rseq=0 $H $Y || { echo "tun: hev-socks5-tunnel did not start"; exit 1; }
     for i in 1 2 3 4 5 6 7 8 9 10; do ip link show xtun0 >/dev/null 2>&1 && break; sleep 0.3; done
     ip link set xtun0 up
     # "Internet via Tunnel" means all of it: two /1 routes win over any default route
