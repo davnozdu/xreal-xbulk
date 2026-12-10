@@ -1,5 +1,7 @@
 # xreal-xbulk
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 Быстрый USB-канал между XREAL One Pro и телефоном в обход сетевого стека.
 
 Очки добавляют к своему USB-гаджету дополнительный интерфейс производителя (класс 0xff) с двумя bulk-каналами. Компьютеры и телефоны без приложения его игнорируют. Интернет и всё остальное продолжают работать по NCM/ECM. Приложение-компаньон XREAL Stream открывает этот интерфейс через Android USB Host API, root не нужен, и гонит по нему TCP-соединения плеера и лаунчера.
@@ -58,3 +60,13 @@ GitHub Actions собирает статический `xbulkd` под aarch64 (
 ```sh
 aarch64-linux-gnu-gcc -O2 -Wall -static -pthread -o xbulkd xbulkd.c
 ```
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
