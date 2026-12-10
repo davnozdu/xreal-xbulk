@@ -9,7 +9,9 @@
  *  - OPEN :8765 from the glasses (XREAL Stream media) -> this phone's 127.0.0.1:8765;
  *  - 127.0.0.1:18764 here -> the glasses' launcher :8764 (XREAL Stream control);
  *  - 127.0.0.1:8022 here -> the glasses' ssh :22 (adb forward tcp:N tcp:8022, then ssh -p N);
- *  - re-scans every second, so unplug/replug and glasses reboots just reconnect.
+ *  - idles on kernel uevents (NETLINK_KOBJECT_UEVENT): a plug, a replug or the glasses
+ *    adding the tunnel interface to their gadget wakes it up, so there is no sysfs scan
+ *    while nothing is attached; a 30 s fallback rescan covers a missed event.
  *
  *  - UDP flows of the glasses' apps (T_UDPOPEN/T_UDP) -> a connected UDP socket here;
  *  - DNS queries from the glasses (T_DNSQ) -> Android's own resolver (private DNS, VPN).
@@ -25,6 +27,7 @@
 #include <net/if.h>
 #include <android/multinetwork.h>
 #include <linux/usbdevice_fs.h>
+#include <linux/netlink.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -683,20 +686,23 @@ static int find_glasses(char *node, size_t nodelen)
 }
 
 /* ---------------- session ---------------- */
-static void session(const char *node)
+/* 0 — the interface is not ours to take (absent, or the app holds it), 1 — claimed but no
+ * HELLO came, 2 — it was linked and the link just dropped (claim again at once). */
+static int session(const char *node)
 {
 	ufd = open(node, O_RDWR | O_CLOEXEC);
-	if (ufd < 0) { logm("open %s: %s", node, strerror(errno)); return; }
+	if (ufd < 0) { logm("open %s: %s", node, strerror(errno)); return 0; }
 	unsigned int itf = (unsigned)ifnum;
 	if (ioctl(ufd, USBDEVFS_CLAIMINTERFACE, &itf) < 0) {
 		/* XREAL Stream may hold it (no root path): leave it to the app */
 		if (verbose) logm("claim %s if %d: %s", node, ifnum, strerror(errno));
 		close(ufd);
 		ufd = -1;
-		return;
+		return 0;
 	}
 	dead = 0;
 	linked = 0;
+	int ever = 0;   /* a HELLO arrived at least once: the link dropped, not the glasses */
 	wmax = 256 * 1024;
 	last_rx = last_tx = now_ms();
 	/* HELLO: version, window, features, then the phone's LAN (Wi-Fi) IPv4 and prefix
@@ -751,6 +757,7 @@ static void session(const char *node)
 			handle(acc[off], sid, acc + off + HDR, len);
 			off += HDR + len;
 			if (!was && linked) {
+				ever = 1;
 				logm("linked (%s), glasses window %u KB", node, peer_window / 1024);
 				pthread_create(&pt, NULL, ping_thread, NULL);
 			}
@@ -774,6 +781,37 @@ static void session(const char *node)
 	close(ufd);
 	ufd = -1;
 	logm("session ended");
+	return ever ? 2 : 1;
+}
+
+/* ---------------- idle: wait for kernel uevents, do not scan ---------------- */
+/* The glasses add the tunnel interface to their gadget only while "USB Tunnel" is on, and
+ * that re-enumerates the device; a plug is a uevent too. So while there is nothing to claim
+ * the daemon can sleep on NETLINK_KOBJECT_UEVENT and wake up on exactly those two events
+ * instead of walking /sys/bus/usb/devices once a second (a wakeup a second, all night). */
+static int uevent_open(void)
+{
+	struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_groups = 1 };
+	int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+	if (fd < 0) return -1;
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		int err = errno;
+		close(fd);
+		errno = err;
+		return -1;
+	}
+	return fd;
+}
+
+/* Sleep until a USB change or ms; the timeout is only a fallback for a missed event. */
+static void wait_change(int nl, int ms)
+{
+	if (nl < 0) { poll(NULL, 0, ms); return; }
+	struct pollfd p = { .fd = nl, .events = POLLIN };
+	if (poll(&p, 1, ms) > 0) {
+		char b[2048];
+		while (recv(nl, b, sizeof(b), MSG_DONTWAIT) > 0) {}
+	}
 }
 
 int main(int argc, char **argv)
@@ -795,8 +833,14 @@ int main(int argc, char **argv)
 			logm("listen 127.0.0.1:%d: %s", f->local, strerror(errno));
 	}
 	char node[64];
+	int nl = uevent_open();
+	if (nl < 0) logm("uevent: %s, polling every 4 s instead", strerror(errno));
 	for (;;) {
-		if (find_glasses(node, sizeof(node)) == 0) session(node);
-		sleep(1);
+		/* 2 = a link just dropped with the glasses still attached: take it back at once.
+		 * 1 = claimed but the glasses never answered: retry in a second.
+		 * 0 = nothing to claim: sleep until USB actually changes. */
+		int r = find_glasses(node, sizeof(node)) == 0 ? session(node) : 0;
+		if (r == 2) continue;
+		wait_change(nl, r == 1 ? 1000 : (nl >= 0 ? 30000 : 4000));
 	}
 }
