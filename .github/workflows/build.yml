@@ -83,6 +83,7 @@ jobs:
             Install on the glasses with `xreal-pkg install xbulk` (package `xreal-xbulk.tar.gz`); the phone side ships in the cast-cancel Magisk module (root) or XREAL Stream (no root) — this release needs no phone update.
             `usbevent` is the new phone-side helper for the cast-cancel module (v1.6): it sleeps in `recv()` on the kernel's uevent channel and tells the module when something is plugged into USB, so the module costs nothing while the glasses are unplugged. Not needed by the glasses.
             Off by default: enable it in the launcher's Settings -> "USB Tunnel" / "Internet via Tunnel".
+            Since v0.3.1: `xbulk-phone` idles on kernel uevents instead of scanning sysfs every second (ships in cast_cancel v1.6 and XREAL Stream 0.5.2), and `usbevent` is published next to it — the phone-side helper the cast_cancel module uses for the same reason. The glasses side is unchanged.
 
             Since v0.2.0:
             - UDP for the whole system: xbulkd answers SOCKS5 UDP ASSOCIATE, so hev-socks5-tunnel carries QUIC, NTP, DNS of static programs and NFS over UDP. Before it replied "command not supported" and every kernel UDP flow died.

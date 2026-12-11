@@ -9,8 +9,10 @@
 ## Установка и включение
 
 1. На очках: `xreal-pkg install xbulk` (или установщик с `--with xbulk`). Нужен лаунчер v0.5.1+.
-2. На телефоне: с root — модуль [cast_cancel v1.4](https://github.com/davnozdu/cast-cancel)
-   (демон, без диалогов); без root — [XREAL Stream 0.5.0](https://github.com/davnozdu/xreal-android-companion).
+2. На телефоне: с root — модуль [cast_cancel v1.6](https://github.com/davnozdu/cast-cancel)
+   (демон, без диалогов); без root — [XREAL Stream 0.5.2](https://github.com/davnozdu/xreal-android-companion).
+   Обоим нужен `xbulk-phone` с телефонной стороны туннеля; он лежит в модуле и в приложении,
+   а этот релиз содержит его же отдельным файлом вместе с `usbevent` (см. ниже).
 3. В настройках очков: «USB Tunnel» — видео и управление XREAL Stream по туннелю;
    «Internet via Tunnel» — весь интернет очков (TCP, DNS, UDP, NTP) через телефон, раздача не нужна.
    Оба пункта по умолчанию выключены.
@@ -36,6 +38,13 @@ DNS: пока сессии нет, в resolv.conf остаются сервер�
 
 Журналы: на очках `/tmp/xbulk.log` (RAM), на телефоне `/data/adb/xbulk-phone.log`
 (подключения и ошибки, до 256 КБ). Подробный журнал — только с `-v`.
+
+**Телефонная сторона не опрашивает шину.** `xbulk-phone` в простое спит в `recv` на
+`NETLINK_KOBJECT_UEVENT`: подключение очков и включение у них «USB Tunnel» перечисляют USB
+заново, поэтому событие приходит от ядра; проверка раз в 30 с осталась только на случай
+пропущенного события (≈1 с ЦП в сутки). Рядом лежит `usbevent` — тот же приём для модуля
+cast_cancel: он печатает `usb add` / `usb remove` / `usb ifadd` / `drm change` и им же
+пользуется демон диалога, чтобы в простое не тратить ничего. Для очков он не нужен.
 
 ## Замеры (USB 2.0, Mac как хост)
 
